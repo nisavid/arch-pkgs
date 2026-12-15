@@ -34,7 +34,58 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          # The candidate-set tests walk main's history, so a shallow
+          # checkout would make their git checks skip.
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Fetch the commits the candidate-set manifest records
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Checkout's safe.directory lives only in its own temporary HOME, and
+          # this step runs git as root before the test step's chown.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${GITHUB_WORKSPACE}"
+          manifest=docs/maintainers/evidence/open-webui-household-candidate-set-2026-10-02.json
+          # Read the SHAs from the manifest, so a recorded build commit that is
+          # on no branch or tag (such as one only a pull request ref keeps)
+          # needs no hard-coded ref. A commit that cannot be fetched fails here
+          # instead of making a test skip.
+          recorded=$(python3 - "${manifest}" <<'PY'
+          import json
+          import re
+          import sys
+
+          wanted = {"source_commit", "adoption_main_commit"}
+          found = set()
+
+          def walk(value):
+              if isinstance(value, dict):
+                  for key, item in value.items():
+                      if key in wanted:
+                          if not (isinstance(item, str) and re.fullmatch(r"[0-9a-f]{40}", item)):
+                              raise SystemExit(f"{key} is not a full commit SHA: {item!r}")
+                          found.add(item)
+                      walk(item)
+              elif isinstance(value, list):
+                  for item in value:
+                      walk(item)
+
+          with open(sys.argv[1], encoding="utf-8") as handle:
+              walk(json.load(handle))
+          if not found:
+              raise SystemExit("the manifest records no commits")
+          print("\n".join(sorted(found)))
+          PY
+          )
+          mapfile -t commits <<<"${recorded}"
+          for commit in "${commits[@]}"; do
+            if ! git cat-file -e "${commit}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --quiet origin "${commit}"
+            fi
+            git cat-file -e "${commit}^{commit}"
+            printf 'present: %s\n' "${commit}"
+          done
 
       - name: Verify required test tools
         shell: bash
