@@ -14,7 +14,7 @@
         "size": 186956865,
         "sha256": "31f3fbefc2ef3c4a6e8b8ee885372a1020de563c8845904d9a716fed5896d77a",
         "source": "open-webui/2059571",
-        "source_commit": "2059571d63b02ee1d66b3dfed943c7554a643876"
+        "source_commit": "9dc3f7a98d824e851bfa8e45651bcc08ef47f474"
       },
       "source_commit_basis": "recorded-build-commit",
       "role": "deployed",
