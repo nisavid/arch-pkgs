@@ -124,3 +124,89 @@ jobs:
           # This module uses disposable directories only. Root is required to
           # exercise ownership checks; it does not operate on host services.
           python3 -m unittest tests.test_local_service_tls_lifecycle -v
+
+  required:
+    name: Repository consistency gate
+    needs: [consistency, service-tls]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Check required job results
+        if: ${{ always() }}
+        shell: sh
+        working-directory: .
+        env:
+          NEEDS_RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          printf 'Needed job results: %s\n' "$NEEDS_RESULTS"
+          remaining=$NEEDS_RESULTS
+          while :; do
+            case "$remaining" in
+              success) exit 0 ;;
+              success,*) remaining=${remaining#*,} ;;
+              *) exit 1 ;;
+            esac
+          done
+
+  # Optional. See "Opt in to a gate-passed comment" in nisavid/pipelines
+  # docs/github-actions/required-gate.md.
+  gate-passed:
+    needs: [required]
+    if: >-
+      needs.required.result == 'success' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    continue-on-error: true
+    timeout-minutes: 1
+    concurrency:
+      group: gate-passed-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+      cancel-in-progress: false
+    steps:
+      - name: Comment on the pull request
+        shell: bash
+        working-directory: .
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          unset GH_TOKEN # Use this job's GITHUB_TOKEN.
+
+          marker="<!-- gate-passed:$PR_HEAD_SHA -->"
+          body=$(printf "All gates in this run passed at %s. Check the pull request's merge status separately, including app checks and gates outside this run.\n\n%s" "${PR_HEAD_SHA:0:7}" "$marker")
+
+          comments="repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments"
+          existing=$(gh api --paginate --slurp "$comments?per_page=100" |
+            jq -r --arg sha "$PR_HEAD_SHA" --arg marker "$marker" '
+              def legacy_comment($lines):
+                "<!-- gate-passed:" as $prefix | ":\($sha) -->" as $suffix |
+                ($lines[2] // "") as $line |
+                ($line | ltrimstr($prefix) | rtrimstr($suffix)) as $gate |
+                ($line | startswith($prefix) and endswith($suffix)) and
+                ($lines[1] == "") and
+                ($lines[0] == "\($gate) passed at \($sha[0:7]).");
+              first(.[][] | select(.user.login == "github-actions[bot]") |
+                ((.body // "") | split("\n")) as $lines |
+                select(($lines | index($marker)) != null or legacy_comment($lines)) | true) // empty
+            ')
+          current_head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha // empty')
+          if [[ -z "$current_head" ]]; then
+            printf 'Could not read the current pull request head.\n' >&2
+            exit 1
+          fi
+          if [[ "$current_head" != "$PR_HEAD_SHA" ]]; then
+            printf 'Skipping comment for %s. Pull request head is %s.\n' "$PR_HEAD_SHA" "$current_head"
+            exit 0
+          fi
+
+          if [[ -z "$existing" ]]; then
+            gh api --silent --method POST "$comments" -f "body=$body"
+          fi
