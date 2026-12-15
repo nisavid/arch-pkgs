@@ -43,6 +43,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Checkout's safe.directory lives only in its own temporary HOME, and
+          # this step runs git as root before the test step's chown.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="${GITHUB_WORKSPACE}"
           manifest=docs/maintainers/evidence/open-webui-household-candidate-set-2026-10-02.json
           # Read the SHAs from the manifest, so a recorded build commit that is
           # on no branch or tag (such as one only a pull request ref keeps)
