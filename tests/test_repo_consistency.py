@@ -1006,6 +1006,25 @@ class RepositoryConsistencyWorkflowTests(unittest.TestCase):
             text.index("- name: Check out repository"),
         )
 
+    def test_workflow_aggregate_gate_needs_every_gated_job(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        jobs = workflow["jobs"]
+        required = jobs["required"]
+
+        self.assertEqual(required["name"], "Repository consistency gate")
+        self.assertEqual(
+            set(required["needs"]),
+            set(jobs) - {"required", "gate-passed"},
+        )
+        self.assertEqual(required["if"], "${{ always() }}")
+
+        self.assertIs(jobs["gate-passed"]["continue-on-error"], True)
+        for job_id, job in jobs.items():
+            needs = job.get("needs", [])
+            if isinstance(needs, str):
+                needs = [needs]
+            self.assertNotIn("gate-passed", needs, job_id)
+
 
 if __name__ == "__main__":
     unittest.main()
