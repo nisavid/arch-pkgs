@@ -19,7 +19,7 @@
       "source_commit_basis": "recorded-build-commit",
       "role": "deployed",
       "package_directory": "packages/open-webui",
-      "package_tree": "1ec719e07e43fdaea7fe1f24bb2d73f658da96d8",
+      "package_tree": "0ec719e07e43fdaea7fe1f24bb2d73f658da96d8",
       "main_tree_delta": [],
       "evidence": [
         "https://github.com/nisavid/arch-pkgs/issues/88#issuecomment-5957006596"
