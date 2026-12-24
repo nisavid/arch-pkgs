@@ -76,8 +76,10 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
     def setUp(self):
         self.gate = load_module("household_rag_gate", RAG_GATE)
 
-    def parse_patched_source(self, relative: str) -> ast.Module:
-        """Parse one upstream file with its 0005 hunks applied."""
+    def exec_patched_definitions(
+        self, relative: str, names: set[str], namespace: dict
+    ) -> set[str]:
+        """Execute the named definitions, nested ones too, of one 0005-patched file."""
 
         with tempfile.TemporaryDirectory() as temp_dir:
             source_root = Path(temp_dir)
@@ -93,28 +95,24 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(applied.returncode, 0, applied.stderr)
-            return ast.parse(path.read_text(encoding="utf-8"))
-
-    def exec_patched_definitions(
-        self, relative: str, names: set[str], namespace: dict
-    ) -> set[str]:
-        """Execute the named top-level definitions of one 0005-patched file."""
-
-        nodes: list[ast.stmt] = [
-            node
-            for node in self.parse_patched_source(relative).body
-            if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
-            and node.name in names
-        ]
-        exec(  # noqa: S102 - executes extracted definitions from the exact bound source
-            compile(
-                ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
-                relative,
-                "exec",
-            ),
-            namespace,
-        )
-        return {getattr(node, "name", "") for node in nodes}
+            parsed = ast.parse(path.read_text(encoding="utf-8"))
+            nodes: list[ast.stmt] = [
+                node
+                for node in ast.walk(parsed)
+                if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+                and node.name in names
+            ]
+            defined = {getattr(node, "name", "") for node in nodes}
+            self.assertEqual(len(nodes), len(defined), "a name is defined twice")
+            exec(  # noqa: S102 - executes extracted definitions from the exact bound source
+                compile(
+                    ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
+                    str(path),
+                    "exec",
+                ),
+                namespace,
+            )
+        return defined
 
     def test_required_gate_starts_closed_and_only_semantic_qualification_reopens(self):
         self.gate.configure_required_reranker(True)
@@ -1163,14 +1161,6 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
             )
             return form_data, metadata, []
 
-        # process_chat is nested in the chat_completion route.
-        process_chat = next(
-            node
-            for node in ast.walk(
-                self.parse_patched_source("backend/open_webui/main.py")
-            )
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "process_chat"
-        )
         ask_model = mock.AsyncMock()
         main = {
             "HTTPException": FixtureHTTPException,
@@ -1185,15 +1175,12 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
             "process_chat_response": mock.AsyncMock(),
             "status": SimpleNamespace(HTTP_400_BAD_REQUEST=HTTPStatus.BAD_REQUEST),
         }
-        exec(  # noqa: S102 - executes one extracted function from the exact bound source
-            compile(
-                ast.fix_missing_locations(
-                    ast.Module(body=[process_chat], type_ignores=[])
-                ),
-                "backend/open_webui/main.py",
-                "exec",
+        # process_chat is nested in the chat_completion route.
+        self.assertEqual(
+            self.exec_patched_definitions(
+                "backend/open_webui/main.py", {"process_chat"}, main
             ),
-            main,
+            {"process_chat"},
         )
 
         request = SimpleNamespace(
