@@ -55,6 +55,13 @@ def load_module(name: str, path: Path):
     return module
 
 
+class FixtureHTTPException(Exception):
+    def __init__(self, status_code, detail):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
 class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -69,10 +76,8 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
     def setUp(self):
         self.gate = load_module("household_rag_gate", RAG_GATE)
 
-    def exec_patched_definitions(
-        self, relative: str, names: set[str], namespace: dict
-    ) -> set[str]:
-        """Execute the named top-level definitions of one 0005-patched file."""
+    def parse_patched_source(self, relative: str) -> ast.Module:
+        """Parse one upstream file with its 0005 hunks applied."""
 
         with tempfile.TemporaryDirectory() as temp_dir:
             source_root = Path(temp_dir)
@@ -88,21 +93,27 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(applied.returncode, 0, applied.stderr)
-            parsed = ast.parse(path.read_text(encoding="utf-8"))
-            nodes: list[ast.stmt] = [
-                node
-                for node in parsed.body
-                if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
-                and node.name in names
-            ]
-            exec(  # noqa: S102 - executes extracted definitions from the exact bound source
-                compile(
-                    ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
-                    str(path),
-                    "exec",
-                ),
-                namespace,
-            )
+            return ast.parse(path.read_text(encoding="utf-8"))
+
+    def exec_patched_definitions(
+        self, relative: str, names: set[str], namespace: dict
+    ) -> set[str]:
+        """Execute the named top-level definitions of one 0005-patched file."""
+
+        nodes: list[ast.stmt] = [
+            node
+            for node in self.parse_patched_source(relative).body
+            if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
+            and node.name in names
+        ]
+        exec(  # noqa: S102 - executes extracted definitions from the exact bound source
+            compile(
+                ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
+                relative,
+                "exec",
+            ),
+            namespace,
+        )
         return {getattr(node, "name", "") for node in nodes}
 
     def test_required_gate_starts_closed_and_only_semantic_qualification_reopens(self):
@@ -374,12 +385,6 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
                 and node.name == "get_rag_health"
             )
             health_node.decorator_list = []
-
-            class FixtureHTTPException(Exception):
-                def __init__(self, status_code, detail):
-                    super().__init__(detail)
-                    self.status_code = status_code
-                    self.detail = detail
 
             namespace = {
                 "Depends": lambda _dependency: None,
@@ -1034,6 +1039,253 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
                     self.assertEqual(vector_searches, [])
                     embedding_function.assert_not_awaited()
                     self.gate.require_required_reranker(marker)
+
+    def exec_retrieval_with_failed_prefetch(self, injected: Exception) -> dict:
+        """Define the 0005-patched retrieval chain over a store whose get() fails."""
+
+        class FixtureConfig:
+            # The packaged retrieval settings that reach this path.
+            values: ClassVar[dict] = {
+                "rag.enable_hybrid_search": True,
+                "rag.full_context": False,
+                "rag.bypass_embedding_and_retrieval": False,
+                "rag.top_k": 3,
+                "rag.top_k_reranker": 3,
+                "rag.relevance_threshold": 0.0,
+                "rag.hybrid_bm25_weight": 0.5,
+                "rag.enable_hybrid_search_enriched_texts": False,
+            }
+
+            @classmethod
+            async def get(cls, key):
+                return cls.values.get(key)
+
+            @classmethod
+            async def get_many(cls, *keys):
+                return {key: cls.values.get(key) for key in keys}
+
+        namespace = {
+            "ASYNC_VECTOR_DB_CLIENT": SimpleNamespace(
+                get=mock.AsyncMock(side_effect=injected)
+            ),
+            "BYPASS_RETRIEVAL_ACCESS_CONTROL": False,
+            "Config": FixtureConfig,
+            "Files": SimpleNamespace(
+                get_file_by_id=mock.AsyncMock(
+                    return_value=SimpleNamespace(id="file-a", user_id="fixture-user")
+                )
+            ),
+            "RAGUnavailableError": self.gate.RAGUnavailableError,
+            "UserModel": object,
+            "asyncio": asyncio,
+            "filter_accessible_collections": mock.AsyncMock(
+                side_effect=lambda names, _user: names
+            ),
+            "log": mock.Mock(),
+            # Qdrant has no backend-native hybrid search.
+            "query_doc_with_native_hybrid_search": mock.AsyncMock(return_value=None),
+            "require_safe_retrieval_mode": self.gate.require_safe_retrieval_mode,
+        }
+        retrieval = {
+            "get_sources_from_items",
+            "query_collection",
+            "query_collection_with_hybrid_search",
+        }
+        self.assertEqual(
+            self.exec_patched_definitions(
+                "backend/open_webui/retrieval/utils.py", retrieval, namespace
+            ),
+            retrieval,
+        )
+        return namespace
+
+    def test_failed_prefetch_escapes_get_sources_from_items(self):
+        # get_sources_from_items logs and drops any other retrieval error, so
+        # without its re-raise a failed prefetch would return empty sources.
+        injected = RuntimeError("Unexpected Response: 400 (Bad Request)")
+        namespace = self.exec_retrieval_with_failed_prefetch(injected)
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object()))
+        )
+        self.gate.configure_required_reranker(True)
+        self.gate.qualify_required_reranker([0.91, 0.08])
+
+        with self.assertRaises(self.gate.RAGUnavailableError) as refused:
+            asyncio.run(
+                namespace["get_sources_from_items"](
+                    request,
+                    [{"type": "file", "id": "file-a"}],
+                    ["private query"],
+                    mock.AsyncMock(),
+                    3,
+                    object(),
+                    3,
+                    0.0,
+                    0.5,
+                    True,
+                    user=SimpleNamespace(id="fixture-user", role="user"),
+                )
+            )
+        # The cause shows the refusal came from the prefetch, not a mode check.
+        self.assertIs(refused.exception.__cause__, injected)
+
+    def test_failed_prefetch_reaches_the_chat_503_through_the_files_handler(self):
+        # The failed prefetch passes the get_sources_from_items and files
+        # handler re-raises, then process_chat answers with the 503. Without
+        # either re-raise, the chat would go on to the model with no sources.
+        # test_file_context_off_attachment_chat_refuses_while_closed pins the
+        # re-raise in process_chat_payload, which this test stands in for.
+        injected = RuntimeError("Unexpected Response: 400 (Bad Request)")
+        retrieval = self.exec_retrieval_with_failed_prefetch(injected)
+        middleware = {
+            "Config": retrieval["Config"],
+            "RAGUnavailableError": self.gate.RAGUnavailableError,
+            "Request": object,
+            "UserModel": object,
+            "generate_queries": mock.AsyncMock(side_effect=RuntimeError("no model")),
+            "get_last_user_message": lambda messages: messages[-1]["content"],
+            "get_sources_from_items": retrieval["get_sources_from_items"],
+            "log": mock.Mock(),
+            "require_file_rag_ready": self.gate.require_file_rag_ready,
+        }
+        self.assertEqual(
+            self.exec_patched_definitions(
+                "backend/open_webui/utils/middleware.py",
+                {"chat_completion_files_handler"},
+                middleware,
+            ),
+            {"chat_completion_files_handler"},
+        )
+
+        async def process_chat_payload(request, form_data, user, metadata, _model):
+            form_data, _flags = await middleware["chat_completion_files_handler"](
+                request, form_data, {"__event_emitter__": mock.AsyncMock()}, user
+            )
+            return form_data, metadata, []
+
+        # process_chat is nested in the chat_completion route.
+        process_chat = next(
+            node
+            for node in ast.walk(
+                self.parse_patched_source("backend/open_webui/main.py")
+            )
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "process_chat"
+        )
+        ask_model = mock.AsyncMock()
+        main = {
+            "HTTPException": FixtureHTTPException,
+            "JSONResponse": type("FixtureJSONResponse", (), {}),
+            "RAGUnavailableError": self.gate.RAGUnavailableError,
+            "asyncio": asyncio,
+            "build_chat_response_context": mock.AsyncMock(),
+            "chat_completion_handler": ask_model,
+            "drain_approved_tool_calls": mock.AsyncMock(return_value=False),
+            "log": mock.Mock(),
+            "process_chat_payload": process_chat_payload,
+            "process_chat_response": mock.AsyncMock(),
+            "status": SimpleNamespace(HTTP_400_BAD_REQUEST=HTTPStatus.BAD_REQUEST),
+        }
+        exec(  # noqa: S102 - executes one extracted function from the exact bound source
+            compile(
+                ast.fix_missing_locations(
+                    ast.Module(body=[process_chat], type_ignores=[])
+                ),
+                "backend/open_webui/main.py",
+                "exec",
+            ),
+            main,
+        )
+
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object()))
+        )
+        metadata = {"files": [{"type": "file", "id": "file-a"}]}
+        self.gate.configure_required_reranker(True)
+        self.gate.qualify_required_reranker([0.91, 0.08])
+        with self.assertRaises(FixtureHTTPException) as refused:
+            asyncio.run(
+                main["process_chat"](
+                    request,
+                    {
+                        "metadata": metadata,
+                        "messages": [{"role": "user", "content": "private query"}],
+                        "model": "chat",
+                    },
+                    SimpleNamespace(id="fixture-user", role="user"),
+                    metadata,
+                    {},
+                )
+            )
+        self.assertEqual(refused.exception.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(refused.exception.detail, self.gate.RAG_UNAVAILABLE_DETAIL)
+        retrieval["ASYNC_VECTOR_DB_CLIENT"].get.assert_awaited_once()
+        ask_model.assert_not_awaited()
+
+    def test_failed_prefetch_makes_query_collection_answer_503(self):
+        # Without 0005's mapping, the endpoint's catch-all answers 400.
+        injected = RuntimeError("Unexpected Response: 400 (Bad Request)")
+        retrieval = self.exec_retrieval_with_failed_prefetch(injected)
+        routes = {}
+
+        def post(path):
+            return lambda handler: routes.setdefault(path, handler)
+
+        namespace = {
+            "Depends": lambda _dependency: None,
+            "ERROR_MESSAGES": SimpleNamespace(
+                DEFAULT=lambda error, _prefix: str(error)
+            ),
+            "HTTPException": FixtureHTTPException,
+            "QueryCollectionsForm": object,
+            "RAGUnavailableError": self.gate.RAGUnavailableError,
+            "Request": object,
+            "_validate_collection_access": mock.AsyncMock(),
+            "get_retrieval_config": mock.AsyncMock(
+                return_value=SimpleNamespace(
+                    BYPASS_EMBEDDING_AND_RETRIEVAL=False,
+                    ENABLE_RAG_HYBRID_SEARCH=True,
+                    ENABLE_RAG_HYBRID_SEARCH_ENRICHED_TEXTS=False,
+                    HYBRID_BM25_WEIGHT=0.5,
+                    RELEVANCE_THRESHOLD=0.0,
+                    TOP_K=3,
+                    TOP_K_RERANKER=3,
+                )
+            ),
+            "get_verified_user": object(),
+            "log": mock.Mock(),
+            "query_collection_with_hybrid_search": retrieval[
+                "query_collection_with_hybrid_search"
+            ],
+            "require_safe_retrieval_mode": self.gate.require_safe_retrieval_mode,
+            "router": SimpleNamespace(post=post),
+            "status": SimpleNamespace(HTTP_400_BAD_REQUEST=HTTPStatus.BAD_REQUEST),
+        }
+        self.exec_patched_definitions(
+            "backend/open_webui/routers/retrieval.py",
+            {"query_collection_handler"},
+            namespace,
+        )
+        request = SimpleNamespace(
+            app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object()))
+        )
+        form = SimpleNamespace(
+            collection_names=["file-a"],
+            query="private query",
+            k=None,
+            k_reranker=None,
+            r=None,
+            hybrid=None,
+            hybrid_bm25_weight=None,
+            enable_enriched_texts=None,
+        )
+        self.gate.configure_required_reranker(True)
+        self.gate.qualify_required_reranker([0.91, 0.08])
+
+        with self.assertRaises(FixtureHTTPException) as refused:
+            asyncio.run(routes["/query/collection"](request, form, object()))
+        self.assertEqual(refused.exception.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(refused.exception.detail, self.gate.RAG_UNAVAILABLE_DETAIL)
+        retrieval["ASYNC_VECTOR_DB_CLIENT"].get.assert_awaited_once()
 
     def test_mixed_full_context_chat_refuses_while_closed_and_passes_when_qualified(
         self,
