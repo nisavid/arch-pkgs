@@ -6,7 +6,7 @@
  import os
  import shutil
  import subprocess
-@@ -14,11 +15,23 @@
+@@ -14,11 +15,25 @@
          npm = shutil.which('npm')
          if npm is None:
              raise RuntimeError('NodeJS `npm` is required for building Open Webui but it was not found')
@@ -21,16 +21,17 @@
 +        stderr.write('\n### vite build\n')
 +        # npm sets this for its scripts; vite.config.ts reads it as APP_VERSION.
 +        with open('package.json', encoding='utf-8') as package:
-+            os.environ['npm_package_version'] = json.load(package)['version']
-+        # The v0.14.3 tag commit and the channel upstream's release build sets. Without
++            release = json.load(package)['version']
++        os.environ['npm_package_version'] = release
++        # The release's tag commit and the channel upstream's release build sets. Without
 +        # them, scripts/build-info.js asks git, which would find the packaging repository.
-+        os.environ['APP_BUILD_HASH'] = 'dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5'
++        # Keyed by version, so another release fails here until its commit is recorded.
++        os.environ['APP_BUILD_HASH'] = {'0.14.3': 'dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5'}[release]
 +        os.environ['APP_BUILD_CHANNEL'] = 'main'
          node_options = os.environ.get('NODE_OPTIONS', '')
          if '--max-old-space-size' not in node_options:
--            os.environ['NODE_OPTIONS'] = f'{node_options} --max-old-space-size=8192'.strip()
+             os.environ['NODE_OPTIONS'] = f'{node_options} --max-old-space-size=8192'.strip()
 -        subprocess.run([npm, 'run', 'build'], check=True)  # noqa: S603
-+            os.environ['NODE_OPTIONS'] = f'{node_options} --max-old-space-size=12288'.strip()
 +        vite = os.path.join(os.getcwd(), 'node_modules', '.bin', 'vite')
 +        if not os.path.isfile(vite):
 +            raise RuntimeError('frozen npm install did not provide the Vite executable')

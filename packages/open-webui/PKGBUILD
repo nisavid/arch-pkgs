@@ -109,7 +109,7 @@ sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
             '71c7bf5e1a6626a0734b1185e5c27ddb47c1904fd18cdac3e0e97d262a0b9e72'
             '999b46aaaccd834400784274058b82e4580f86c332db2671893f1b6461aa78d8'
             '776b0652aeaa8416dc976d3d7615b99738016ddd022963f2c35a8fd953184085'
-            '21caf2cb2224ce5c8faf567cc22bb4e5480758c219da6a01f16234493494da45'
+            'dac539913f88d0d86b6b40bd9fdf1db09fc982911f269c5825f1eb35749206e5'
             'f8edc3ac9f00ae5fd69c29732d3724a7bcd57875425d3722104071d888bfbc8c'
             'bcfa997c7db1020a554e5d84e36d6f70c52a8470612c68ac72e98701d84f46dd'
             'd587e3b193c80f27bdfbc32ff14c36adce3e9d8c287641311a5fbb7e3d046672'
@@ -209,7 +209,9 @@ build() {
   export CCACHE_DISABLE=1
   export CYPRESS_CACHE_FOLDER="${srcdir}/cypress-cache"
   export CYPRESS_INSTALL_BINARY=0
-  export NODE_OPTIONS="--max_old_space_size=4096"
+  # The limit upstream's build script sets. hatch_build.py adds its own unless it
+  # finds this spelling, with dashes.
+  export NODE_OPTIONS="--max-old-space-size=12288"
   export HOME="${srcdir}/build-home"
   export NPM_CONFIG_CACHE="${srcdir}/npm-cache"
   export NPM_CONFIG_OFFLINE=true

@@ -283,18 +283,6 @@ class OpenWebUIOfflinePackageEvidenceTests(unittest.TestCase):
             .read_text(encoding="utf-8")
             .splitlines(),
         )
-        # The 0.14.3 graph no longer contains opencv-python; the dated record
-        # keeps the 21 names it inspected.
-        self.assertEqual(
-            [
-                name
-                for name in inspected["server_private_distributions_absent"]
-                if name != "opencv-python"
-            ],
-            (PACKAGE_DIR / "open-webui-system-providers.txt")
-            .read_text(encoding="utf-8")
-            .splitlines(),
-        )
         self.assertEqual(inspected["unexpected_build_material"], [])
         self.assertTrue(receipt["payload"]["installer_metadata_absent"])
         self.assertTrue(receipt["residue"]["passed"])

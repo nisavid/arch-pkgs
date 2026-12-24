@@ -405,10 +405,25 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
 
     def test_frontend_build_sets_the_release_version_and_commit(self):
         patch = read(OPEN_WEBUI / "0003-build-frozen-frontend.patch")
-        self.assertIn("+            os.environ['npm_package_version'] = ", patch)
-        self.assertRegex(patch, r"(?m)^\+ +os\.environ\['APP_BUILD_HASH'\] = '[0-9a-f]{40}'$")
+        recipe = read(OPEN_WEBUI / "PKGBUILD")
+        pkgver = re.search(r"(?m)^pkgver=(.+)$", recipe).group(1)
+        self.assertIn("+        os.environ['npm_package_version'] = release\n", patch)
+        self.assertIn(
+            f"+        os.environ['APP_BUILD_HASH'] = {{'{pkgver}': "
+            "'dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5'}[release]\n",
+            patch,
+        )
         self.assertIn("npm, 'run', 'crypto:verify'", patch)
-        self.assertNotIn("APP_BUILD_HASH", read(OPEN_WEBUI / "PKGBUILD"))
+        self.assertNotIn("APP_BUILD_HASH", recipe)
+
+    def test_only_the_recipe_sets_the_frontend_heap_limit(self):
+        recipe = read(OPEN_WEBUI / "PKGBUILD")
+        patch = read(OPEN_WEBUI / "0003-build-frozen-frontend.patch")
+        self.assertEqual(
+            re.findall(r"(?m)^ *export NODE_OPTIONS=(.*)$", recipe),
+            ['"--max-old-space-size=12288"'],
+        )
+        self.assertNotRegex(patch, r"(?m)^[+-].*max.old.space.size")
 
     def test_private_lock_verifier_rejects_a_locked_but_unrelated_root_swap(self):
         spec = importlib.util.spec_from_file_location(
