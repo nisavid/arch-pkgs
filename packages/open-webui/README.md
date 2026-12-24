@@ -668,8 +668,9 @@ points per request.
     non-system application closure privately with exact hashes.
   - Leave out `datasets`, and with it the local `transformers` text-to-speech
     engine ([Packaged Boundary](#packaged-boundary)).
-  - Select `anyio==4.14.2` instead of upstream's locked 4.14.0 for
-    GHSA-82r6-8w77-94w6 ([Private Python closure](#private-python-closure)).
+  - Select fixed releases of eight private distributions instead of the
+    versions upstream locks, each for a published advisory
+    ([Private Python closure](#private-python-closure)).
   - Freeze the frontend build, Unix-socket-only service, external-reranker
     failure boundary, automatic credential delivery, and forward-only session
     epoch as package-owned source and service assets.
@@ -731,16 +732,28 @@ pacman-owned distributions, and the verifier's `EXPECTED_OMITTED` removes
 source archive upload. The lock therefore admits only index files that
 existed when upstream published the release.
 
-One version deliberately diverges from upstream's `uv.lock`: the constraints
-select `anyio==4.14.2`, where upstream locks 4.14.0. GHSA-82r6-8w77-94w6
-affects AnyIO through 4.14.1, and 4.14.2 is the patched release
-([#118](https://github.com/nisavid/arch-pkgs/issues/118)); PyPI published it
-before the index cutoff. The lock verifier records this in
-`EXPECTED_SECURITY_OVERRIDES` and accepts it only while upstream still locks
-4.14.0, so a release refresh must revisit it. The override covers the server
-closure only: the release wheel's browser-side Pyodide files still include
-upstream's `anyio-4.13.0` wheel. They run in the browser, and only when code
-execution or the code interpreter is enabled; the packaged defaults keep
+Eight versions deliberately diverge from upstream's `uv.lock`, each for a
+published advisory:
+
+| Package | Upstream | Selected | Advisories, with the version that fixes each |
+| --- | --- | --- | --- |
+| `anyio` | 4.14.0 | 4.14.2 | GHSA-82r6-8w77-94w6 (4.14.2) |
+| `certifi` | 2026.6.17 | 2026.11.20 | GHSA-6q48-6c7w-9gw2 (2026.10.18) |
+| `h2` | 4.3.0 | 4.4.1 | GHSA-6hr6-w5qg-qmwg (4.4.1) |
+| `hpack` | 4.1.0 | 4.2.0 | GHSA-8v8h-hg4w-mvq2 (4.2.0) |
+| `mako` | 1.3.12 | 1.4.3 | GHSA-5639-2j2p-m4mx (1.4.2) |
+| `multidict` | 6.7.1 | 6.9.1 | GHSA-54p9-h82j-f925 (6.9.1) |
+| `pyasn1` | 0.6.3 | 0.6.5 | GHSA-m4p7-r5rc-7g4j, GHSA-8ppf-4f7h-5ppj, and GHSA-hm4w-wwcw-mr6r (0.6.4); GHSA-2qm8-x737-gmw5, GHSA-9m75-vc3g-4x39, GHSA-fm9c-5rcf-2q5p, and GHSA-mm57-4v3p-rchx (0.6.5) |
+| `urllib3` | 2.7.0 | 2.8.1 | GHSA-8988-9cw3-xx77, GHSA-gh4c-6fx4-qh6g, and GHSA-vxq7-64xx-v4gw (2.8.0) |
+
+PyPI published every selected version before the index cutoff. The lock
+verifier records each pair in `EXPECTED_SECURITY_OVERRIDES` and accepts it
+only while upstream still locks the version in the second column, so a release
+refresh must revisit it. The AnyIO decision is
+[#118](https://github.com/nisavid/arch-pkgs/issues/118). The overrides cover
+the server closure only: the release wheel's browser-side Pyodide files still
+include upstream's `anyio-4.13.0` wheel. They run in the browser, and only when
+code execution or the code interpreter is enabled; the packaged defaults keep
 both off.
 
 Regenerate and verify the lock from an exact downloaded source archive with:

@@ -231,7 +231,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         )
         self.assertEqual(
             hashlib.sha256(lock_bytes).hexdigest(),
-            "122afb34eb47d2023773091b2fad2b80789b41e94b8ff6f2d9ef9843166779aa",
+            "12bfa2b3458022311f621af78df487e25450718c81fc339c48321806ae03ced5",
         )
         for block in re.split(r"(?m)(?=^[A-Za-z0-9][A-Za-z0-9._-]*==)", lock):
             if re.search(r"(?m)^[A-Za-z0-9][A-Za-z0-9._-]*==", block):
@@ -301,7 +301,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             ),
             (
                 "open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst",
-                "71c7bf5e1a6626a0734b1185e5c27ddb47c1904fd18cdac3e0e97d262a0b9e72",
+                "573dc199e7490ff7af70cd9b902bd706c08737a7e06de67da0256be5e9518557",
             ),
         ):
             self.assertIn(asset, source_info)
@@ -338,7 +338,6 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertEqual(providers, sorted(set(providers)))
         self.assertIn("portalocker==3.2.0", constraints)
         self.assertIn("qdrant-client==1.20.0", constraints)
-        self.assertIn("anyio==4.14.2", constraints)
         for binding in (
             "e4856018f0286c06f32d1b79ea15708f86fad3746d22c0ea24df552bc432883a",
             "x86_64-unknown-linux-gnu",
@@ -493,10 +492,30 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         verifier = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
 
-        # GHSA-82r6-8w77-94w6 affects anyio <= 4.14.1 (#118).
-        self.assertEqual(
-            verifier.EXPECTED_SECURITY_OVERRIDES, {"anyio": ("4.14.0", "4.14.2")}
-        )
+        recorded = {
+            "anyio": ("4.14.0", "4.14.2"),
+            "certifi": ("2026.6.17", "2026.11.20"),
+            "h2": ("4.3.0", "4.4.1"),
+            "hpack": ("4.1.0", "4.2.0"),
+            "mako": ("1.3.12", "1.4.3"),
+            "multidict": ("6.7.1", "6.9.1"),
+            "pyasn1": ("0.6.3", "0.6.5"),
+            "urllib3": ("2.7.0", "2.8.1"),
+        }
+        self.assertEqual(verifier.EXPECTED_SECURITY_OVERRIDES, recorded)
+        constraints = read(OPEN_WEBUI / "open-webui-private-constraints.txt").splitlines()
+        lock = read(OPEN_WEBUI / "open-webui-private-requirements.lock")
+        readme = read(OPEN_WEBUI / "README.md")
+        for name, (locked, selected) in recorded.items():
+            with self.subTest(override=name):
+                self.assertIn(f"{name}=={selected}", constraints)
+                self.assertIn(f"\n{name}=={selected} \\\n", lock)
+                self.assertRegex(
+                    readme,
+                    rf"(?m)^\| `{name}` \| {re.escape(locked)} \| {re.escape(selected)} "
+                    r"\| GHSA-",
+                )
+
         overrides = {"anyio": ("4.14.0", "4.14.2")}
         upstream = {"anyio": "4.14.0", "idna": "3.10"}
         selected = verifier.apply_security_overrides(upstream, overrides)
@@ -512,18 +531,18 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             ):
                 verifier.apply_security_overrides(stale, overrides)
 
-        # The override must flow through verify_upstream_binding, the path main() uses:
-        # only the replacement version satisfies it, never an arbitrary one.
-        target = {"anyio": "4.14.0", "idna": "3.10"}
+        # The overrides must flow through verify_upstream_binding, the path main() uses:
+        # only each replacement version satisfies it, never an arbitrary one.
+        target = {"idna": "3.10"} | {name: pair[0] for name, pair in recorded.items()}
+        accepted = {"idna": "3.10"} | {name: pair[1] for name, pair in recorded.items()}
         with mock.patch.object(verifier, "target_private_closure", return_value=target):
-            verifier.verify_upstream_binding({}, {"anyio": "4.14.2", "idna": "3.10"})
-            for version in ("4.14.0", "4.14.1", "4.14.3"):
-                with self.subTest(version=version), self.assertRaisesRegex(
-                    verifier.VerificationError, "drifted=\\['anyio'\\]"
-                ):
-                    verifier.verify_upstream_binding(
-                        {}, {"anyio": version, "idna": "3.10"}
-                    )
+            verifier.verify_upstream_binding({}, accepted)
+            for name, (locked, selected) in recorded.items():
+                for version in (locked, f"{selected}.1"):
+                    with self.subTest(override=name, version=version), self.assertRaisesRegex(
+                        verifier.VerificationError, rf"drifted=\['{name}'\]"
+                    ):
+                        verifier.verify_upstream_binding({}, accepted | {name: version})
 
     def test_provider_boundary_rejects_missing_system_file_inventories(self):
         verifier_path = OPEN_WEBUI / "verify-open-webui-provider-boundary.py"

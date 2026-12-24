@@ -59,7 +59,7 @@ _pyodide_manifest_sha256=198658434ac1bcdcb3e5b404328e217caeaa71ea5abdc09e30ba2df
 # Build-input releases: the Python closure's tag ends in the first 8 hex of
 # its lock's sha256, so a new lock gets a new release.
 _npm_closure_release=open-webui-0.14.3-offline-closures-v1
-_python_closure_release=open-webui-0.14.3-python-closure-122afb34
+_python_closure_release=open-webui-0.14.3-python-closure-12bfa2b3
 source=(
   "open_webui-${pkgver}.tar.gz::https://files.pythonhosted.org/packages/e5/24/2ae900d1b00f5ebef49c9565c1205a98ad2841173832cc240a91cfe11881/open_webui-${pkgver}.tar.gz"
   "open_webui-${pkgver}-py3-none-any.whl::https://files.pythonhosted.org/packages/06/c0/fdead379a6be2bb2a9b3af4ac1d6486e58af909b8194a9882960750020e8/open_webui-${pkgver}-py3-none-any.whl"
@@ -106,7 +106,7 @@ noextract=(
 sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
             '3ac23e4b582f73fafa2ad3c91a1798ede29821b1531b893c46ed701b0289a2d6'
             'af2c8817cb435930f4d90282b4bd788612c9ebca4c6af3b9e5613f287a4173cb'
-            '71c7bf5e1a6626a0734b1185e5c27ddb47c1904fd18cdac3e0e97d262a0b9e72'
+            '573dc199e7490ff7af70cd9b902bd706c08737a7e06de67da0256be5e9518557'
             '999b46aaaccd834400784274058b82e4580f86c332db2671893f1b6461aa78d8'
             '776b0652aeaa8416dc976d3d7615b99738016ddd022963f2c35a8fd953184085'
             'dac539913f88d0d86b6b40bd9fdf1db09fc982911f269c5825f1eb35749206e5'
@@ -122,11 +122,11 @@ sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
             'ce7a27f9d7ba521215aa6e7acee115b099e5734d3cecfbb7ffac04a56f210608'
             '8a4118830686d9a0a5e8aa2828a560f0374ad063eb81d7483df3417ae4dcc74f'
             '953bf54b5f3c40707e3dc8ddd18f9f53c2c778e14a01d62f3cb5d9e1e7725111'
-            '122afb34eb47d2023773091b2fad2b80789b41e94b8ff6f2d9ef9843166779aa'
-            '0839517d6b7eeffa1ea49e6ff6b6f76fa247eee72f3bb0cdfbc38334795911b1'
+            '12bfa2b3458022311f621af78df487e25450718c81fc339c48321806ae03ced5'
+            'ec22e3acb25c8e16119944543c35f9c4f56dbdac0db32223b23f0d0da938af2d'
             '70eaab6c4c32a05697540334ace0bc6143ff0b6128f83cdb961fc58d45f7da68'
             '670b2ca62c4ba409834863db2232ee97de170485d8f81e6ba6c59855286a56b4'
-            '423e940bf80c65918e5d3bd1cc918a50ff0457dfe9ac76959a5224915bad3436'
+            '1f782f2c52bf3ebc3856c45dcf840c52fde32eae2e180a8b724720f887b7cfa1'
             'f057bc3c5a0e3f18be4b685038fe493ac8b63df4ba9ca257d3f8417661d4564d'
             '6ec9842298a39f2113d7f248e39eea6eb08c27a745dd33414b2d3299c6e7399c'
             '5490285dd1c1940dddb30d66ff97463172aa6591c290bd60748d9d98a2d1338d'
