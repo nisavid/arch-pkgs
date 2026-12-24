@@ -737,7 +737,7 @@ published advisory:
 
 | Package | Upstream | Selected | Advisories, with the version that fixes each |
 | --- | --- | --- | --- |
-| `anyio` | 4.14.0 | 4.14.2 | GHSA-82r6-8w77-94w6 (4.14.2) |
+| `anyio` | 4.14.0 | 4.14.2 | GHSA-3w57-8xmc-8v26, GHSA-5p39-cfhj-2xmp, and GHSA-82r6-8w77-94w6 (4.14.2) |
 | `certifi` | 2026.6.17 | 2026.11.20 | GHSA-6q48-6c7w-9gw2 (2026.10.18) |
 | `h2` | 4.3.0 | 4.4.1 | GHSA-6hr6-w5qg-qmwg (4.4.1) |
 | `hpack` | 4.1.0 | 4.2.0 | GHSA-8v8h-hg4w-mvq2 (4.2.0) |
@@ -751,10 +751,7 @@ verifier records each pair in `EXPECTED_SECURITY_OVERRIDES` and accepts it
 only while upstream still locks the version in the second column, so a release
 refresh must revisit it. The AnyIO decision is
 [#118](https://github.com/nisavid/arch-pkgs/issues/118). The overrides cover
-the server closure only: the release wheel's browser-side Pyodide files still
-include upstream's `anyio-4.13.0` wheel. They run in the browser, and only when
-code execution or the code interpreter is enabled; the packaged defaults keep
-both off.
+the server closure only.
 
 Regenerate and verify the lock from an exact downloaded source archive with:
 
