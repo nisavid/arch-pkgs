@@ -1,37 +1,42 @@
+# Leave the machine-learning and native stack to the system packages named in
+# open-webui-system-providers.txt.
+#
+# datasets is dropped too, and nothing replaces it: its pinned multiprocess
+# 0.70.16 has no Python 3.14 build. Open WebUI imports it only in
+# load_speech_pipeline, so the local "transformers" text-to-speech engine is
+# unavailable in this package. External text-to-speech engines are unaffected.
 --- a/pyproject.toml
 +++ b/pyproject.toml
-@@ -70,10 +70,6 @@
-     "PyMySQL==1.2.0",
+@@ -62,11 +62,6 @@
+     "opensearch-py==3.2.0",
      "boto3==1.42.62",
      
 -    "transformers==5.5.4",
--    "sentence-transformers==5.5.1",
+-    "sentence-transformers==5.7.0",
 -    "accelerate==1.13.0",
+-    "datasets==4.0.0",
 -    "pyarrow==20.0.0", # fix: pin pyarrow version to 20 for rpi compatibility #15897
      "einops==0.8.2",
  
      "ftfy==6.3.1",
-@@ -89,23 +85,16 @@
+@@ -77,20 +72,12 @@
+     "Markdown==3.11.4",
      "beautifulsoup4==4.14.3",
      "lxml==6.1.1",
-     "pypandoc==1.17",
 -    "pandas==3.0.3",
-     "openpyxl==3.1.5",
-     "pyxlsb==1.0.10",
-     "xlrd==2.0.2",
+     "python-calamine==0.10.0",
      "validators==0.35.0",
-     "psutil==7.2.2",
 -    "sentencepiece==0.2.1",
      "soundfile==0.13.1",
      "azure-ai-documentintelligence==1.0.2",
  
--    "pillow==12.2.0",
+-    "pillow==13.0.0",
 -    "opencv-python-headless==4.13.0.92",
--    "rapidocr==3.9.2",
-     "rank-bm25==0.2.2",
-
+-    "rapidocr==3.10.0",
+ 
 -    "onnxruntime==1.26.0",
 -    "faster-whisper==1.2.1",
+-    "av==14.0.1", # Caution: Set due to FATAL FIPS SELFTEST FAILURE, see discussion https://github.com/open-webui/open-webui/discussions/15720
  
-     "black==26.5.1",
      "youtube-transcript-api==1.2.4",
+ 

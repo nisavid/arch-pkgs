@@ -40,7 +40,6 @@ PROVIDER_ROOTS = {
     "faster-whisper": ("faster_whisper",),
     "numpy": ("numpy",),
     "onnxruntime": ("onnxruntime",),
-    "opencv-python": ("cv2",),
     "opencv-python-headless": ("cv2",),
     "pandas": ("pandas",),
     "pillow": ("PIL",),
@@ -188,8 +187,8 @@ def decode_mtree(body: bytes) -> bytes:
 def load_providers() -> list[str]:
     provider_file = Path(__file__).with_name("open-webui-system-providers.txt")
     providers = provider_file.read_text(encoding="utf-8").splitlines()
-    if len(providers) != 21 or providers != sorted(set(providers)):
-        raise InspectionError("system-provider list is not the audited 21-name set")
+    if len(providers) != 20 or providers != sorted(set(providers)):
+        raise InspectionError("system-provider list is not the audited 20-name set")
     if set(providers) != set(PROVIDER_ROOTS):
         raise InspectionError("system-provider roots do not cover the audited set")
     return providers

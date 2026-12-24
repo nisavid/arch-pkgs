@@ -1,7 +1,11 @@
 # open-webui
 
-Disposable Arch package candidate for Open WebUI 0.11.4-5 and the fresh household
+Disposable Arch package candidate for Open WebUI 0.14.3-1 and the fresh household
 native-RAG boundary.
+
+**This recipe does not build yet.** The 0.14.3 re-baseline has moved the sources,
+the private lock, the offline closures, and patches 0001–0004. Patches 0005–0012
+still target 0.11.4, so `prepare()` stops at 0005 until they are redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -13,8 +17,8 @@ remains in
 
 The [2026-10-26 administrator-bootstrap validation](../../docs/maintainers/open-webui-admin-bootstrap-validation-2026-10-26.md)
 records a successful offline build, whole-archive inspection, and full packaged
-application checks for this candidate. These scoped checks do not replace the
-integrated acceptance and promotion gates above.
+application checks for 0.11.4-4, not for this version. These scoped checks do
+not replace the integrated acceptance and promotion gates above.
 
 ## Packaged Boundary
 
@@ -23,17 +27,24 @@ integrated acceptance and promotion gates above.
   (`open-webui-tailnet.service`) for the tailnet-only production route, and
   Caddy for a possible later route through a local TLS terminator. Neither
   joins the Open WebUI data group.
-- The package builds the exact 0.11.4 source archive, seeds and verifies the 63
+- The package builds the exact 0.14.3 source archive, seeds and verifies the 61
   release-authored Pyodide files from the exact release wheel, runs `npm ci`
   from a verified npm cache, and installs a hash-locked private server
   closure. Both closure archives are immutable
   `makepkg` sources and both installers run in offline mode.
 - The ML and native scientific stack remains pacman-owned. The package verifies
-  that none of the 21 externalized provider distributions or their top-level
+  that none of the 20 externalized provider distributions or their top-level
   import roots appears in the installed private server closure under
   `/opt/open-webui/lib/python3.14/site-packages`. The bundled browser-side
   Pyodide wheels are a separate WebAssembly runtime, not server providers or a
   security boundary.
+- The package leaves out upstream's `datasets` dependency and replaces it with
+  nothing, so the local `transformers` text-to-speech engine is unavailable.
+  External text-to-speech engines are unaffected. `datasets` 4.0.0 needs
+  `multiprocess` below 0.70.17, which has no Python 3.14 build. Open WebUI
+  imports `datasets` only in `load_speech_pipeline`, which also downloads its
+  model and voices by Hugging Face name, and the packaged unit denies that
+  network access. The 0.11.4 package left `datasets` out too.
 - Native RAG uses the five Qdrant collections under `open-webui-rag-v1`, an
   external reranker, and hybrid search. The packaged defaults select the
   external reranker engine, a 30-second reranker timeout, and hybrid search,
@@ -638,12 +649,12 @@ points per request.
 ## Maintenance Baseline
 
 - `authoritative_reference`: same-lane AUR `open-webui` recipe at commit
-  `713042bd9585b692ce0ecd02e5e9482d4daee6c2` (0.11.3-1); no 0.11.4 recipe
-  exists in Arch, CachyOS, or the AUR
-- `advisory_references`: upstream `open-webui/open-webui` 0.11.4 PyPI source
+  `713042bd9585b692ce0ecd02e5e9482d4daee6c2` (0.11.3-1), last compared for
+  0.11.4; recipes for later versions have not been checked
+- `advisory_references`: upstream `open-webui/open-webui` 0.14.3 PyPI source
   archive and build metadata at tag commit
-  `8bd8b4fac5e059578ac0c74b3c18d11139f88b7d`, source SHA-256
-  `1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0`;
+  `dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5`, source SHA-256
+  `2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89`;
   the AUR 0.11.0-1 recipe at `6a65fb1cc4583d1ab9a1215a9cdf74054b36655b`,
   which differs from 0.11.3-1 only in its version strings;
   and repository issues
@@ -655,6 +666,8 @@ points per request.
     Psycopg requirements unchanged.
   - Externalize the accepted system ML/native providers and package the
     non-system application closure privately with exact hashes.
+  - Leave out `datasets`, and with it the local `transformers` text-to-speech
+    engine ([Packaged Boundary](#packaged-boundary)).
   - Select `anyio==4.14.2` instead of upstream's locked 4.14.0 for
     GHSA-82r6-8w77-94w6 ([Private Python closure](#private-python-closure)).
   - Freeze the frontend build, Unix-socket-only service, external-reranker
@@ -705,15 +718,16 @@ source correction does not advance those package or deployment gates.
 
 ### Private Python closure
 
-`open-webui-private-requirements.lock` is generated from the exact 0.11.4
+`open-webui-private-requirements.lock` is generated from the exact 0.14.3
 source archive, whose upstream `uv.lock` is SHA-256
-`f0c49cfa1936887c3447cb4c33cbbfdd2064aa0937140ec1c0520523efae5392`.
-The package-local constraints select the 200 audited release versions,
-including the `qdrant-client==1.18.0` optional backend and its
-`portalocker==3.2.0` dependency. The separate provider list removes the 21
-pacman-owned distributions. Resolution is fixed to CPython 3.14 on
+`e4856018f0286c06f32d1b79ea15708f86fad3746d22c0ea24df552bc432883a`.
+The package-local constraints select the 182 audited release versions,
+including the `qdrant-client==1.20.0` optional backend and its
+`portalocker==3.2.0` dependency. The separate provider list removes the 20
+pacman-owned distributions, and the verifier's `EXPECTED_OMITTED` removes
+`datasets`, which nothing provides. Resolution is fixed to CPython 3.14 on
 `x86_64-unknown-linux-gnu`, uv 0.12.5, and the recorded index cutoff,
-`2026-09-21T19:31:44Z`: the first whole second after PyPI recorded the 0.11.4
+`2026-12-18T17:27:25Z`: the first whole second after PyPI recorded the 0.14.3
 source archive upload. The lock therefore admits only index files that
 existed when upstream published the release.
 
@@ -732,7 +746,7 @@ both off.
 Regenerate and verify the lock from an exact downloaded source archive with:
 
 ```bash
-./generate-open-webui-private-lock.zsh ./open_webui-0.11.4.tar.gz
+./generate-open-webui-private-lock.zsh ./open_webui-0.14.3.tar.gz
 ```
 
 The generator verifies the source and upstream-lock digests, emits hashes for
@@ -744,13 +758,13 @@ bound constants deliberately when changing the release or provider boundary.
 
 The recipe binds two versioned release assets as `noextract` sources:
 
-- `open-webui-npm-offline-closure-0.11.4.tar.zst` contains the 1,231 unique
+- `open-webui-npm-offline-closure-0.14.3.tar.zst` contains the 1,275 unique
   registry tarballs required by the exact release lock. The tracked manifest
-  binds all 1,273 lock records to their SHA-512 integrity values and archive
+  binds all 1,319 lock records to their SHA-512 integrity values and archive
   members. `prepare()` verifies the archive and seeds an isolated npm cache;
   the frontend build then runs `npm ci --offline`.
-- `open-webui-python-offline-closure-0.11.4-cp314-x86_64.tar.zst` contains the
-  200 wheels selected for CPython 3.14 on x86_64 Linux. Its embedded manifest
+- `open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst` contains the
+  182 wheels selected for CPython 3.14 on x86_64 Linux. Its embedded manifest
   binds every file to the private requirements lock. `prepare()` verifies safe
   members and exact identities before extraction; installation uses
   `uv --offline --no-index --require-hashes` against only that wheelhouse.
@@ -762,9 +776,9 @@ the reviewed bytes at the recipe's versioned build-input release:
 
 ```bash
 python npm-offline-closure.py materialize \
-  --lock open_webui-0.11.4/package-lock.json \
+  --lock open_webui-0.14.3/package-lock.json \
   --manifest npm-offline-closure-manifest.json \
-  --archive open-webui-npm-offline-closure-0.11.4.tar.zst \
+  --archive open-webui-npm-offline-closure-0.14.3.tar.zst \
   --cache npm-download-cache
 
 python python-offline-closure.py materialize \
@@ -774,16 +788,15 @@ python python-offline-closure.py archive \
   --lock open-webui-private-requirements.lock \
   --manifest python-closure/manifest.json \
   --wheelhouse python-closure/wheelhouse \
-  --output open-webui-python-offline-closure-0.11.4-cp314-x86_64.tar.zst
+  --output open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst
 ```
 
-The 0.11.4 archives were regenerated this way twice, in independent output
+The 0.14.3 archives were generated this way twice, in independent output
 directories with separate download caches, and both runs matched byte for
-byte. The AnyIO bump changed only the Python archive, which was regenerated
-the same way twice and again matched byte for byte. The recipe fetches the
-npm archive from its `open-webui-0.11.4-offline-closures-v1` build-input
+byte. The recipe fetches the npm archive from its
+`open-webui-0.14.3-offline-closures-v1` build-input
 release. The Python archive has a release of its own, named after its lock:
-`open-webui-0.11.4-python-closure-` plus the first 8 hex characters of
+`open-webui-0.14.3-python-closure-` plus the first 8 hex characters of
 `open-webui-private-requirements.lock`'s sha256. A new lock gets a new
 release, and an unchanged closure is never republished. If the closure's
 bytes ever change for the same lock, for example after a tooling or format
@@ -828,7 +841,7 @@ those verifier bytes immutable at their versioned snapshot path. The maintained
 `inspect-open-webui-package.py` now emits
 `arch-pkgs.open-webui.package-inspection.v2`: it additionally requires
 `open_webui_service_tls.py` in the private Python site-packages directory. Use
-that maintained v2 inspector for the `0.11.4-4` candidate. A changed receipt
+that maintained v2 inspector for the current candidate. A changed receipt
 contract requires a new schema; retain any previously bound helper at an
 immutable versioned path instead of rewriting its historical checkpoint.
 

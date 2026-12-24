@@ -60,29 +60,29 @@ def make_package_tarball(path: Path, name: str, version: str) -> str:
 
 
 class OpenWebUINpmOfflineClosureTests(unittest.TestCase):
-    def test_release_manifest_binds_the_exact_open_webui_011_graph(self):
+    def test_release_manifest_binds_the_exact_open_webui_0143_graph(self):
         manifest_bytes = RELEASE_MANIFEST.read_bytes()
         manifest = json.loads(manifest_bytes)
 
         self.assertEqual(
             hashlib.sha256(manifest_bytes).hexdigest(),
-            "11d3edcf787dc09034a1d36fe6e9e47b8c75175e6b3c68f89a9e030a5e63a7ea",
+            "5490285dd1c1940dddb30d66ff97463172aa6591c290bd60748d9d98a2d1338d",
         )
         self.assertEqual(
             manifest["lockfile_sha256"],
-            "377444ce2229a8a2d047414bf9010da8a1c0ab2f0de11991e9ca4992e615aff3",
+            "7a8b7a112178e4a7e4840b08db17762b6b8a60b11be4ee56da16cfc460a9478b",
         )
         self.assertEqual(
-            manifest["project"], {"name": "open-webui", "version": "0.11.4"}
+            manifest["project"], {"name": "open-webui", "version": "0.14.3"}
         )
-        self.assertEqual(manifest["package_record_count"], 1273)
-        self.assertEqual(manifest["unique_tarball_count"], 1231)
+        self.assertEqual(manifest["package_record_count"], 1319)
+        self.assertEqual(manifest["unique_tarball_count"], 1275)
         self.assertEqual(
-            sum(entry["size"] for entry in manifest["tarballs"]), 887017231
+            sum(entry["size"] for entry in manifest["tarballs"]), 908212561
         )
         self.assertEqual(
             sum(len(entry["lock_paths"]) for entry in manifest["tarballs"]),
-            1273,
+            1319,
         )
         urls = [entry["url"] for entry in manifest["tarballs"]]
         self.assertEqual(urls, sorted(set(urls)))

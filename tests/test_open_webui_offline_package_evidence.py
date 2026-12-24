@@ -125,7 +125,7 @@ class OpenWebUIOfflinePackageEvidenceTests(unittest.TestCase):
         )
 
         # The record is the dated 0.11.0-3 checkpoint. The recipe now builds
-        # from the 0.11.4 closures, which test_open_webui_package binds, so
+        # from the 0.14.3 closures, which test_open_webui_package binds, so
         # the record's assets are no longer recipe inputs.
         srcinfo = (PACKAGE_DIR / ".SRCINFO").read_text(encoding="utf-8")
         for asset in release["assets"]:
@@ -283,8 +283,14 @@ class OpenWebUIOfflinePackageEvidenceTests(unittest.TestCase):
             .read_text(encoding="utf-8")
             .splitlines(),
         )
+        # The 0.14.3 graph no longer contains opencv-python; the dated record
+        # keeps the 21 names it inspected.
         self.assertEqual(
-            inspected["server_private_distributions_absent"],
+            [
+                name
+                for name in inspected["server_private_distributions_absent"]
+                if name != "opencv-python"
+            ],
             (PACKAGE_DIR / "open-webui-system-providers.txt")
             .read_text(encoding="utf-8")
             .splitlines(),

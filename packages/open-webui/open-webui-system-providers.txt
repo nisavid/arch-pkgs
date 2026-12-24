@@ -4,7 +4,6 @@ ctranslate2
 faster-whisper
 numpy
 onnxruntime
-opencv-python
 opencv-python-headless
 pandas
 pillow
