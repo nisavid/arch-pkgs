@@ -779,6 +779,11 @@ refresh must revisit it. The AnyIO decision is
 the server closure only. The release wheel's browser-side Pyodide files keep
 upstream's own copies of `anyio`, `certifi`, and `urllib3`.
 
+`tests/test_open_webui_pdf_loader.py` runs upstream's PDF loader on small PDFs
+and records where pypdf 7.2.0 returns different text from 6.21.4. CI runs it
+with the pinned pypdf and fails if a test skips. To test a built package, set
+`OPEN_WEBUI_PRIVATE_SITE` to its private site-packages directory.
+
 Regenerate and verify the lock from an exact downloaded source archive with:
 
 ```bash
