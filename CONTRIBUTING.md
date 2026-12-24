@@ -11,8 +11,9 @@ Signed-off-by: Your Name <you@example.com>
 The trailer certifies the
 [Developer Certificate of Origin](https://developercertificate.org/) for that
 commit. Add it with `git commit -s`; the name and email come from your Git
-configuration. Commits made through GitHub's web editor get it from the
-repository's web sign-off setting.
+configuration. Commits made in this repository through GitHub's web editor get
+it from the repository's web sign-off setting. A fork follows its own setting:
+turn it on there, or add the trailer to the commit message yourself.
 
 ## Commits and pull requests
 
