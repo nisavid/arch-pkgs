@@ -22,8 +22,8 @@ Your job is not to make a package build once. Your job is to leave behind packag
 - Validate package changes with fresh evidence before claiming success.
 - Use Conventional Commits for all commits.
 - Pull requests are squash-merged and the pull request title becomes the commit
-  subject, so write it as a Conventional Commit. Sign off every commit; see
-  `CONTRIBUTING.md`.
+  subject, so write it as a Conventional Commit. Sign off every commit in a
+  pull request; see `CONTRIBUTING.md`.
 
 ## Package maintenance expectations
 

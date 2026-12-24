@@ -2,7 +2,7 @@
 
 ## Sign-off
 
-Every commit carries a `Signed-off-by` trailer:
+Every commit in a pull request carries a `Signed-off-by` trailer:
 
 ```text
 Signed-off-by: Your Name <you@example.com>
@@ -15,14 +15,17 @@ configuration. Commits made in this repository through GitHub's web editor get
 it from the repository's web sign-off setting. A fork follows its own setting:
 turn it on there, or add the trailer to the commit message yourself.
 
+The squash commit on `main` needs no sign-off of its own. The sign-offs on the
+pull request's commits are the record.
+
 ## Commits and pull requests
 
 - Use [Conventional Commits](https://www.conventionalcommits.org/) for commit
   messages.
 - Pull requests are squash-merged; no other merge method is enabled. The pull
   request title becomes the commit subject on `main`, so write it as a
-  Conventional Commit. The squash commit body holds only the trailers GitHub
-  adds.
+  Conventional Commit. The squash commit body is blank except for any trailers
+  GitHub adds.
 
 ## Agent instructions
 
