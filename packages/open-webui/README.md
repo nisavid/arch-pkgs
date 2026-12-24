@@ -121,6 +121,13 @@ not replace the integrated acceptance and promotion gates above.
   The root-only forward session epoch lives separately under
   `/var/lib/open-webui-session-epoch` and is outside application snapshots and
   rollback state.
+- `ENABLE_PLUGINS=true` is upstream's master switch for three settings.
+  `ENABLE_TOOL_SERVERS=true` turns on tool servers and machines;
+  `ENABLE_TOOLS=false` and `ENABLE_FUNCTIONS=false` turn off custom tools and
+  custom functions, including filters and actions.
+  Open WebUI reads all four from the environment at every start, not from its
+  database. The unit's network limit applies to the service's own connections
+  to tool servers and machines.
 - Signup, API keys, server-side package installation, profile-image URL
   forwarding, code execution/interpreter, automations, update checks, and
   non-loopback IP egress are disabled by the packaged baseline. The household
