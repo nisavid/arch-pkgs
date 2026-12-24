@@ -7,6 +7,10 @@ import sys
 import time
 from pathlib import Path
 
+# The package uses no orjson, not even the system's; see
+# open-webui-sitecustomize.py in the package source.
+sys.modules["orjson"] = None
+
 
 class CommissioningError(RuntimeError):
     pass

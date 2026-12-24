@@ -56,4 +56,15 @@ export PYTHONPATH="/opt/open-webui/lib/python3.14/site-packages${PYTHONPATH:+:${
 if [ "${1:-}" = "--version" ] || [ "${1:-}" = "-V" ]; then
   exec /usr/bin/python -c 'from open_webui.env import VERSION; print(VERSION)'
 fi
+
+# The package holds a client for Qdrant and no other vector store. Upstream
+# defaults to chroma when VECTOR_DB is unset and compares the exact value.
+if [ "${VECTOR_DB:-}" != qdrant ]; then
+  if [ -z "${VECTOR_DB:-}" ]; then
+    echo "open-webui: VECTOR_DB is not set; this package supports only VECTOR_DB=qdrant" >&2
+  else
+    echo "open-webui: VECTOR_DB is '${VECTOR_DB}'; this package supports only VECTOR_DB=qdrant" >&2
+  fi
+  exit 78
+fi
 exec /usr/bin/python -c 'from open_webui_service_tls import configure_or_exit; configure_or_exit(); from open_webui import app; app()' "$@"

@@ -14,6 +14,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
+# The package uses no orjson, not even the system's; see
+# open-webui-sitecustomize.py in the package source.
+sys.modules["orjson"] = None
+
 DEFAULT_LEDGER_PATH = Path("/var/lib/open-webui-session-epoch/current")
 MAX_SESSION_EPOCH = (1 << 63) - 1
 MAX_SERIALIZED_EPOCH_BYTES = len(str(MAX_SESSION_EPOCH))

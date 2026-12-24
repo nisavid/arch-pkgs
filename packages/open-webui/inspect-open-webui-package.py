@@ -15,11 +15,12 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
-SCHEMA = "arch-pkgs.open-webui.package-inspection.v2"
+SCHEMA = "arch-pkgs.open-webui.package-inspection.v3"
 GENERIC_BUILD_PATHS = {"/build", "/tmp", "/var/tmp"}
 PYODIDE_PREFIX = "open_webui/frontend/pyodide/"
 CRITICAL_FILES = (
     "opt/open-webui/lib/python3.14/site-packages/open_webui_service_tls.py",
+    "opt/open-webui/lib/python3.14/site-packages/sitecustomize.py",
     "etc/open-webui/open-webui.env",
     "usr/bin/open-webui",
     "usr/lib/systemd/system/open-webui.service",
@@ -54,6 +55,37 @@ PROVIDER_ROOTS = {
     "tokenizers": ("tokenizers",),
     "torch": ("torch", "torchgen"),
     "transformers": ("transformers",),
+}
+
+# The distributions that verify-open-webui-private-lock.py records in
+# EXPECTED_REMOVED, with the paths each one installs. OpenTelemetry's
+# distributions share one namespace with opentelemetry-api, which stays.
+REMOVED_ROOTS = {
+    "build": ("build",),
+    "chromadb": ("chromadb", "chromadb_rust_bindings", "schemas"),
+    "durationpy": ("durationpy",),
+    "importlib-resources": ("importlib_resources",),
+    "kubernetes": ("kubernetes",),
+    "mmh3": ("mmh3",),
+    "oauthlib": ("oauthlib",),
+    "opentelemetry-exporter-otlp-proto-common": (
+        "opentelemetry/exporter/otlp/proto/common",
+    ),
+    "opentelemetry-exporter-otlp-proto-grpc": (
+        "opentelemetry/exporter/otlp/proto/grpc",
+    ),
+    "opentelemetry-proto": ("opentelemetry/proto",),
+    "opentelemetry-sdk": ("opentelemetry/sdk",),
+    "opentelemetry-semantic-conventions": ("opentelemetry/semconv",),
+    "orjson": ("orjson",),
+    "overrides": ("overrides",),
+    "pybase64": ("pybase64",),
+    "pydantic-settings": ("pydantic_settings",),
+    "pypika": ("pypika",),
+    "pyproject-hooks": ("pyproject_hooks",),
+    "requests-oauthlib": ("requests_oauthlib",),
+    "tenacity": ("tenacity",),
+    "websocket-client": ("websocket",),
 }
 
 
@@ -218,6 +250,27 @@ def provider_for_dist_info(root: str, providers: list[str]) -> str | None:
     for provider in providers:
         if distribution == canonical_name(provider):
             return provider
+    return None
+
+
+def removed_distribution(relative: str) -> str | None:
+    """Name the removed distribution that a site-packages path belongs to."""
+    parts = PurePosixPath(relative).parts
+    metadata = re.fullmatch(
+        r"(?P<distribution>.+?)-\d.*\.(?:dist|egg)-info", parts[0]
+    )
+    if metadata is not None:
+        name = canonical_name(metadata.group("distribution"))
+        return name if name in REMOVED_ROOTS else None
+    for name, roots in REMOVED_ROOTS.items():
+        for root in roots:
+            expected = PurePosixPath(root).parts
+            found = parts[: len(expected)]
+            # The last part may be a module file, such as mmh3.cpython-314-….so.
+            if found[:-1] == expected[:-1] and (
+                found[-1] == expected[-1] or found[-1].startswith(f"{expected[-1]}.")
+            ):
+                return name
     return None
 
 
@@ -461,12 +514,16 @@ def inspect_archive(path: Path) -> dict[str, object]:
 
     distribution_violations: list[dict[str, str]] = []
     top_level_violations: list[dict[str, str]] = []
+    removed_present: set[str] = set()
     for name in paths:
         if not name.startswith(site_prefix):
             continue
         relative = name.removeprefix(site_prefix)
         if not relative or relative.startswith(PYODIDE_PREFIX):
             continue
+        removed = removed_distribution(relative)
+        if removed is not None:
+            removed_present.add(removed)
         root = PurePosixPath(relative).parts[0]
         provider = provider_for_dist_info(root, providers)
         if provider is not None:
@@ -488,6 +545,8 @@ def inspect_archive(path: Path) -> dict[str, object]:
                         distribution_violations.append(
                             {"path": name, "provider": provider}
                         )
+                if canonical_name(package_name) in REMOVED_ROOTS:
+                    removed_present.add(canonical_name(package_name))
                 break
     distribution_violations = [
         dict(items)
@@ -503,6 +562,11 @@ def inspect_archive(path: Path) -> dict[str, object]:
     ]
     if distribution_violations or top_level_violations:
         raise InspectionError("server-side externalized provider payload is present")
+    if removed_present:
+        raise InspectionError(
+            "removed distribution is present in the package payload: "
+            + ", ".join(sorted(removed_present))
+        )
 
     pyodide_wheels.sort(key=lambda item: str(item["path"]))
     provider_exceptions = []
@@ -630,6 +694,7 @@ def inspect_archive(path: Path) -> dict[str, object]:
             },
             "regular_file_bytes": regular_file_bytes,
             "regular_file_count": len(payload_file_records),
+            "removed_distributions_absent": sorted(REMOVED_ROOTS),
             "server_provider_boundary": {
                 "distribution_metadata_violations": distribution_violations,
                 "passed": True,

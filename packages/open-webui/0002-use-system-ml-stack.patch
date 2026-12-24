@@ -5,9 +5,16 @@
 # 0.70.16 has no Python 3.14 build. Open WebUI imports it only in
 # load_speech_pipeline, so the local "transformers" text-to-speech engine is
 # unavailable in this package. External text-to-speech engines are unaffected.
+#
+# chromadb is dropped because Qdrant is the package's one vector store. pypdf is
+# the release that open-webui-private-constraints.txt selects.
 --- a/pyproject.toml
 +++ b/pyproject.toml
-@@ -62,11 +62,6 @@
+@@ -58,39 +58,25 @@
+     "openai==2.29.0",
+     "anthropic==0.86.0",
+ 
+-    "chromadb==1.5.9",
      "opensearch-py==3.2.0",
      "boto3==1.42.62",
      
@@ -19,7 +26,11 @@
      "einops==0.8.2",
  
      "ftfy==6.3.1",
-@@ -77,20 +72,12 @@
+     "chardet==7.4.3",
+-    "pypdf==6.21.4",
++    "pypdf==7.2.0",
+     "olefile==0.47",
+     "msoffcrypto-tool==6.0.0",
      "Markdown==3.11.4",
      "beautifulsoup4==4.14.3",
      "lxml==6.1.1",
@@ -33,10 +44,11 @@
 -    "pillow==13.0.0",
 -    "opencv-python-headless==4.13.0.92",
 -    "rapidocr==3.10.0",
- 
+-
 -    "onnxruntime==1.26.0",
 -    "faster-whisper==1.2.1",
 -    "av==14.0.1", # Caution: Set due to FATAL FIPS SELFTEST FAILURE, see discussion https://github.com/open-webui/open-webui/discussions/15720
++
  
      "youtube-transcript-api==1.2.4",
  

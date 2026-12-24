@@ -484,7 +484,7 @@ class AdminBootstrapWrapperTests(unittest.TestCase):
             f"    print(json.dumps({{name: os.environ.get(name) for name in {ADMIN_ENV!r}}}))\n",
             encoding="utf-8",
         )
-        self.environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CREDENTIALS_DIRECTORY": str(self.credentials), "PYTHONPATH": str(modules)}
+        self.environment = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "CREDENTIALS_DIRECTORY": str(self.credentials), "PYTHONPATH": str(modules), "VECTOR_DB": "qdrant"}
         # The test host need not provide Arch's /usr/bin/python. Redirect only
         # that final executable; the real POSIX wrapper's credential logic and
         # Python -c entrypoint are retained and run by /bin/sh.

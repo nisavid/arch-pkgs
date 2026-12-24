@@ -17,6 +17,12 @@ HISTORICAL_INSPECTOR = (
     / "5f21b1cb3870867401721acddeef7e919adfe656"
     / "packages/open-webui/inspect-open-webui-package.py.txt"
 )
+HISTORICAL_V2_INSPECTOR = (
+    REPO_ROOT
+    / "docs/maintainers/evidence/source-snapshots"
+    / "688169205cda161c7c8880e6ef9feddeaeba3551"
+    / "packages/open-webui/inspect-open-webui-package.py.txt"
+)
 SITE = "opt/open-webui/lib/python3.14/site-packages"
 CRITICAL_FILES = {
     "etc/open-webui/open-webui.env": (0o600, b"env\n"),
@@ -30,6 +36,7 @@ CRITICAL_FILES = {
         b"#!/usr/bin/python\n",
     ),
     f"{SITE}/open_webui_service_tls.py": (0o644, b"def configure_environment(): pass\n"),
+    f"{SITE}/sitecustomize.py": (0o644, b"import sys\n"),
     f"{SITE}/open_webui/retrieval/rag_gate.py": (0o644, b"class Gate: pass\n"),
     f"{SITE}/open_webui/utils/session_epoch.py": (0o644, b"EPOCH = 1\n"),
     "usr/share/licenses/open-webui/LICENSE": (0o644, b"license\n"),
@@ -65,7 +72,7 @@ def valid_members() -> list[tuple[tarfile.TarInfo, bytes]]:
         b"pkgbase = open-webui\n"
         b"pkgver = 0.11.0-3\n"
         b"arch = x86_64\n"
-        b"size = 192\n"
+        b"size = 203\n"
         b"builddate = 1787172442\n"
     )
     members = [
@@ -121,7 +128,7 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
         )
         receipt = json.loads(first.stdout)
         self.assertEqual(
-            receipt["schema"], "arch-pkgs.open-webui.package-inspection.v2"
+            receipt["schema"], "arch-pkgs.open-webui.package-inspection.v3"
         )
         self.assertEqual(receipt["archive"]["sha256"], expected_archive_sha256)
         self.assertEqual(receipt["archive"]["duplicate_path_count"], 0)
@@ -135,7 +142,7 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
             {
                 "architecture": "x86_64",
                 "build_timestamp": 1787172442,
-                "installed_size_bytes": 192,
+                "installed_size_bytes": 203,
                 "package_base": "open-webui",
                 "package_name": "open-webui",
                 "package_version": "0.11.0-3",
@@ -169,8 +176,8 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
         self.assertTrue(receipt["payload"]["installer_metadata_absent"])
         self.assertEqual(receipt["payload"]["frontend_entry_count"], 1)
         self.assertEqual(receipt["payload"]["directory_count"], 0)
-        self.assertEqual(receipt["payload"]["regular_file_count"], 14)
-        self.assertEqual(receipt["payload"]["regular_file_bytes"], 192)
+        self.assertEqual(receipt["payload"]["regular_file_count"], 15)
+        self.assertEqual(receipt["payload"]["regular_file_bytes"], 203)
         self.assertTrue(receipt["payload"]["installed_size_matches_pkginfo"])
         self.assertEqual(receipt["payload"]["private_distribution_count"], 0)
         self.assertEqual(
@@ -193,7 +200,7 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
             },
         )
 
-    def test_v2_requires_tls_helper_while_archived_v1_reproduces_old_contract(self):
+    def test_current_requires_tls_helper_while_archived_v1_reproduces_old_contract(self):
         self.assertEqual(
             hashlib.sha256(HISTORICAL_INSPECTOR.read_bytes()).hexdigest(),
             "a49f63893fd0dd7d07b3215b7175cf86ee3cf815fde016f7fa6e67554e235cc5",
@@ -207,11 +214,11 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
             "fdf91cf245d0f5050229b5ea8ef4067c997f79f012e06a16b18e740981b395a3",
         )
         tls_helper = f"{SITE}/open_webui_service_tls.py"
-        old_size = 192 - len(CRITICAL_FILES[tls_helper][1])
+        old_size = 203 - len(CRITICAL_FILES[tls_helper][1])
         members = [
             file_info(
                 info.name,
-                body.replace(b"size = 192\n", f"size = {old_size}\n".encode()),
+                body.replace(b"size = 203\n", f"size = {old_size}\n".encode()),
             )
             if info.name == ".PKGINFO"
             else (info, body)
@@ -417,7 +424,7 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
                 if label == "identity":
                     changed = body.replace(b"pkgver = 0.11.0-3", replacement)
                 else:
-                    changed = body.replace(b"size = 192", replacement)
+                    changed = body.replace(b"size = 203", replacement)
                 members[member_index] = file_info(info.name, changed, info.mode)
                 write_archive(archive, members)
 
@@ -444,6 +451,71 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("server-side externalized provider payload", result.stderr)
 
+    def test_removed_distributions_fail_by_metadata_or_by_import_root(self):
+        cases = {
+            "orjson": (
+                f"{SITE}/orjson/__init__.py",
+                f"{SITE}/orjson-3.11.9.dist-info/WHEEL",
+                f"{SITE}/orjson.cpython-314-x86_64-linux-gnu.so",
+            ),
+            "chromadb": (
+                f"{SITE}/chromadb_rust_bindings/__init__.py",
+                f"{SITE}/ChromaDB-1.5.9.dist-info/WHEEL",
+            ),
+            "websocket-client": (f"{SITE}/websocket/__init__.py",),
+            "opentelemetry-sdk": (f"{SITE}/opentelemetry/sdk/trace/__init__.py",),
+            "opentelemetry-exporter-otlp-proto-grpc": (
+                f"{SITE}/opentelemetry/exporter/otlp/proto/grpc/exporter.py",
+            ),
+        }
+        for name, paths in cases.items():
+            for path in paths:
+                with self.subTest(path=path), tempfile.TemporaryDirectory() as directory:
+                    archive = Path(directory) / "removed.pkg.tar"
+                    write_archive(archive, [*valid_members(), file_info(path, b"")])
+                    result = run_inspector(archive)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(
+                        f"removed distribution is present in the package payload: {name}\n",
+                        result.stderr,
+                    )
+
+    def test_names_near_a_removed_distribution_are_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "near-removed.pkg.tar"
+            write_archive(
+                archive,
+                [
+                    *valid_members(),
+                    *(
+                        file_info(f"{SITE}/{path}", b"")
+                        for path in (
+                            "opentelemetry/trace/__init__.py",
+                            "opentelemetry_api-1.45.3.dist-info/WHEEL",
+                            "websockets/__init__.py",
+                            "open_webui/frontend/pyodide/orjson-3.0-py3-none-any.whl",
+                            "open_webui/retrieval/vector/dbs/chroma.py",
+                        )
+                    ),
+                ],
+            )
+            result = run_inspector(archive)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            len(json.loads(result.stdout)["payload"]["removed_distributions_absent"]), 21
+        )
+
+    def test_v2_inspector_named_by_the_dated_validation_is_retained(self):
+        digest = hashlib.sha256(HISTORICAL_V2_INSPECTOR.read_bytes()).hexdigest()
+        record = REPO_ROOT / (
+            "docs/maintainers/open-webui-admin-bootstrap-validation-2026-10-26.md"
+        )
+        self.assertIn(digest, record.read_text(encoding="utf-8"))
+        self.assertIn(
+            'SCHEMA = "arch-pkgs.open-webui.package-inspection.v2"',
+            HISTORICAL_V2_INSPECTOR.read_text(encoding="utf-8"),
+        )
+
     def test_nearby_distribution_names_do_not_match_externalized_providers(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "nearby-name.pkg.tar"
@@ -457,7 +529,7 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
                     b"pkgbase = open-webui\n"
                     b"pkgver = 0.11.0-3\n"
                     b"arch = x86_64\n"
-                    + f"size = {192 + len(dist_metadata) + len(nearby_wheel)}\n".encode()
+                    + f"size = {203 + len(dist_metadata) + len(nearby_wheel)}\n".encode()
                     + b"builddate = 1787172442\n"
                 ),
             )

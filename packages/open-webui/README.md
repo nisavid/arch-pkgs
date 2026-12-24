@@ -45,6 +45,15 @@ not replace the integrated acceptance and promotion gates above.
   imports `datasets` only in `load_speech_pipeline`, which also downloads its
   model and voices by Hugging Face name, and the packaged unit denies that
   network access. The 0.11.4 package left `datasets` out too.
+- Qdrant is the only vector store. The package leaves out upstream's `chromadb`
+  and the 20 distributions that only `chromadb` needs. The launcher exits with
+  status 78 and a message unless `VECTOR_DB` is exactly `qdrant`, which the
+  packaged defaults set; upstream's own default is `chroma`.
+- The package uses no `orjson`, whether or not the system has one. A private
+  `sitecustomize` module makes `import orjson` raise an `ImportError` in the
+  service's Python processes, and the administrator-commissioning and
+  session-epoch helpers do the same for themselves. Qdrant's client then parses
+  responses with `pydantic_core`.
 - Native RAG uses the five Qdrant collections under `open-webui-rag-v1`, an
   external reranker, and hybrid search. The packaged defaults select the
   external reranker engine, a 30-second reranker timeout, and hybrid search,
@@ -675,7 +684,9 @@ points per request.
     non-system application closure privately with exact hashes.
   - Leave out `datasets`, and with it the local `transformers` text-to-speech
     engine ([Packaged Boundary](#packaged-boundary)).
-  - Select fixed releases of eight private distributions instead of the
+  - Leave out `chromadb` and what only it needs, and keep a system `orjson` out
+    of the service ([Packaged Boundary](#packaged-boundary)).
+  - Select fixed releases of ten private distributions instead of the
     versions upstream locks, each for a published advisory
     ([Private Python closure](#private-python-closure)).
   - Freeze the frontend build, Unix-socket-only service, external-reranker
@@ -729,17 +740,22 @@ source correction does not advance those package or deployment gates.
 `open-webui-private-requirements.lock` is generated from the exact 0.14.3
 source archive, whose upstream `uv.lock` is SHA-256
 `e4856018f0286c06f32d1b79ea15708f86fad3746d22c0ea24df552bc432883a`.
-The package-local constraints select the 182 audited release versions,
+The package-local constraints select the 161 audited release versions,
 including the `qdrant-client==1.20.0` optional backend and its
 `portalocker==3.2.0` dependency. The separate provider list removes the 20
 pacman-owned distributions, and the verifier's `EXPECTED_OMITTED` removes
-`datasets`, which nothing provides. Resolution is fixed to CPython 3.14 on
+`datasets`, which nothing provides. `EXPECTED_REMOVED` removes `chromadb` and
+the 20 distributions that upstream locks only for it. `typer`, `shellingham`,
+and `packaging` also come in only through `chromadb`, but the code that stays
+imports them, so `EXPECTED_RETAINED` keeps them. The verifier fails when a
+removed distribution is in the lock, or when upstream's lock no longer gives
+exactly these two sets. Resolution is fixed to CPython 3.14 on
 `x86_64-unknown-linux-gnu`, uv 0.12.5, and the recorded index cutoff,
 `2026-12-18T17:27:25Z`: the first whole second after PyPI recorded the 0.14.3
 source archive upload. The lock therefore admits only index files that
 existed when upstream published the release.
 
-Eight versions deliberately diverge from upstream's `uv.lock`, each for a
+Ten versions deliberately diverge from upstream's `uv.lock`, each for a
 published advisory:
 
 | Package | Upstream | Selected | Advisories, with the version that fixes each |
@@ -750,7 +766,9 @@ published advisory:
 | `hpack` | 4.1.0 | 4.2.0 | GHSA-8v8h-hg4w-mvq2 (4.2.0) |
 | `mako` | 1.3.12 | 1.4.3 | GHSA-5639-2j2p-m4mx (1.4.2) |
 | `multidict` | 6.7.1 | 6.9.1 | GHSA-54p9-h82j-f925 (6.9.1) |
+| `opentelemetry-api` | 1.44.0 | 1.45.3 | GHSA-xcq7-p3pf-p88h (1.45.1) and GHSA-mf5v-w3w3-f6cg (1.45.2) |
 | `pyasn1` | 0.6.3 | 0.6.5 | GHSA-m4p7-r5rc-7g4j, GHSA-8ppf-4f7h-5ppj, and GHSA-hm4w-wwcw-mr6r (0.6.4); GHSA-2qm8-x737-gmw5, GHSA-9m75-vc3g-4x39, GHSA-fm9c-5rcf-2q5p, and GHSA-mm57-4v3p-rchx (0.6.5) |
+| `pypdf` | 6.21.4 | 7.2.0 | GHSA-vxwm-8m4v-3m2w (7.2.0) |
 | `urllib3` | 2.7.0 | 2.8.1 | GHSA-8988-9cw3-xx77, GHSA-gh4c-6fx4-qh6g, and GHSA-vxq7-64xx-v4gw (2.8.0) |
 
 PyPI published every selected version before the index cutoff. The lock
@@ -758,7 +776,8 @@ verifier records each pair in `EXPECTED_SECURITY_OVERRIDES` and accepts it
 only while upstream still locks the version in the second column, so a release
 refresh must revisit it. The AnyIO decision is
 [#118](https://github.com/nisavid/arch-pkgs/issues/118). The overrides cover
-the server closure only.
+the server closure only. The release wheel's browser-side Pyodide files keep
+upstream's own copies of `anyio`, `certifi`, and `urllib3`.
 
 Regenerate and verify the lock from an exact downloaded source archive with:
 
@@ -781,7 +800,7 @@ The recipe binds two versioned release assets as `noextract` sources:
   members. `prepare()` verifies the archive and seeds an isolated npm cache;
   the frontend build then runs `npm ci --offline`.
 - `open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst` contains the
-  182 wheels selected for CPython 3.14 on x86_64 Linux. Its embedded manifest
+  161 wheels selected for CPython 3.14 on x86_64 Linux. Its embedded manifest
   binds every file to the private requirements lock. `prepare()` verifies safe
   members and exact identities before extraction; installation uses
   `uv --offline --no-index --require-hashes` against only that wheelhouse.
@@ -849,18 +868,22 @@ The receipt binds every archive member by path, type, mode, ownership, size,
 content digest, and link target while keeping the full 28,087-member listing
 out of the repository. The inspector rejects unsafe paths, ownership or modes,
 links, duplicate members, installer metadata, externalized server providers,
-and package-build residue.
+removed distributions, and package-build residue.
 Python is used for this helper because the contract depends on structured tar
 metadata and canonical JSON; it never extracts or executes package payloads.
 
 The published v1 receipt binds the archived inspector's exact SHA-256. Keep
 those verifier bytes immutable at their versioned snapshot path. The maintained
 `inspect-open-webui-package.py` now emits
-`arch-pkgs.open-webui.package-inspection.v2`: it additionally requires
-`open_webui_service_tls.py` in the private Python site-packages directory. Use
-that maintained v2 inspector for the current candidate. A changed receipt
-contract requires a new schema; retain any previously bound helper at an
-immutable versioned path instead of rewriting its historical checkpoint.
+`arch-pkgs.open-webui.package-inspection.v3`. Version 2 added the requirement
+for `open_webui_service_tls.py` in the private Python site-packages directory.
+Version 3 also requires `sitecustomize.py` there, rejects the removed
+distributions, and lists them in `payload.removed_distributions_absent`. Use
+that maintained v3 inspector for the current candidate. The v2 inspector that
+the 0.11.4-4 validation record binds is kept at its own snapshot path. A
+changed receipt contract requires a new schema; retain any previously bound
+helper at an immutable versioned path instead of rewriting its historical
+checkpoint.
 
 That checkpoint does not make the package accepted: the
 integrated provider, restore, and rollback evidence of the one integrated trial
