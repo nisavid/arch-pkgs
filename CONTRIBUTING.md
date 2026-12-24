@@ -25,7 +25,7 @@ pull request's commits are the record.
 - Pull requests are squash-merged; no other merge method is enabled. The pull
   request title becomes the commit subject on `main`, so write it as a
   Conventional Commit. The squash commit body is blank except for any trailers
-  GitHub adds.
+  GitHub adds; whoever merges passes no commit body of their own.
 
 ## Agent instructions
 
