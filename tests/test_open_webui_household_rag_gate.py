@@ -1206,7 +1206,7 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
         self.assertEqual(refused.exception.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
         self.assertEqual(refused.exception.detail, self.gate.RAG_UNAVAILABLE_DETAIL)
         retrieval["ASYNC_VECTOR_DB_CLIENT"].get.assert_awaited_once()
-        ask_model.assert_not_awaited()
+        ask_model.assert_not_called()
 
     def test_failed_prefetch_makes_query_collection_answer_503(self):
         # Without 0005's mapping, the endpoint's catch-all answers 400.
