@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python -IS
 """Advance the root-owned Open WebUI session epoch outside restore state."""
 
 from __future__ import annotations

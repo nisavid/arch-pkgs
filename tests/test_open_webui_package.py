@@ -10,7 +10,9 @@ import socketserver
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -117,6 +119,8 @@ PACKAGED_DEFAULT_KEYS = frozenset(
         "USER_PERMISSIONS_FEATURES_CODE_INTERPRETER",
         "ENABLE_AUTOMATIONS",
         "USER_PERMISSIONS_FEATURES_AUTOMATIONS",
+        "ENABLE_PROGRAMMATIC_TOOL_CALLING",
+        "ENABLE_TOOL_SANDBOX",
         "ENABLE_OLLAMA_API",
         "ENABLE_OPENAI_API",
         "VECTOR_DB",
@@ -147,6 +151,103 @@ HOUSEHOLD_PROFILE_GUARD = (
     f'{{ echo "open-webui: {HOUSEHOLD_PROFILE} exists but is not a file this '
     'service can read" >&2; exit 1; }; fi\''
 )
+
+
+# True only for the exact exception that FastAPI and Qdrant's client expect.
+ORJSON_PROBE = """
+import importlib.util
+def blocked():
+    try:
+        import orjson
+    except ModuleNotFoundError:
+        return importlib.util.find_spec("orjson") is None
+    return False
+"""
+# The lookup order of pydantic_monty/_binary.py. With OPEN_WEBUI_PRIVATE_SITE
+# set to a built package's private site-packages, that file itself is used.
+MONTY_LOOKUP = """
+import os, shutil, sysconfig
+def find_monty_binary():
+    if named := os.environ.get("MONTY_BIN"):
+        return named
+    for scheme in (sysconfig.get_default_scheme(), "posix_user"):
+        program = os.path.join(sysconfig.get_path("scripts", scheme), "monty")
+        if os.path.isfile(program):
+            return program
+    return shutil.which("monty")
+"""
+
+
+@contextlib.contextmanager
+def packaged_launcher(app: str):
+    """Run the packaged launcher on a stub Open WebUI whose app() body is `app`.
+
+    `system` stands for the system's packages and holds an orjson. `state` is
+    the service account's home and working directory, as in the unit.
+    """
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        site, system, state = root / "site", root / "system", root / "state"
+        credentials = root / "credentials"
+        for path in (site / "open_webui", system, state, credentials):
+            path.mkdir(parents=True)
+        (system / "orjson.py").write_text("loads = None\n", encoding="utf-8")
+        for name, text in {
+            "sitecustomize.py": read(OPEN_WEBUI / "open-webui-sitecustomize.py"),
+            "probe.py": ORJSON_PROBE,
+            "open_webui_service_tls.py": "def configure_or_exit(): pass\n",
+            "open_webui/__init__.py": "def app():\n" + textwrap.indent(app, "    "),
+            "open_webui/env.py": "from probe import blocked\nVERSION = blocked()\n",
+        }.items():
+            (site / name).write_text(text, encoding="utf-8")
+        for name in (
+            "webui-secret-key",
+            "oauth-client-info-encryption-key",
+            "oauth-session-token-encryption-key",
+            "valkey-url",
+            "qdrant-runtime-api-key",
+        ):
+            (credentials / name).write_text(name, encoding="utf-8")
+        wrapper = root / "open-webui-wrapper"
+        wrapper.write_text(
+            read(OPEN_WEBUI / "open-webui-wrapper")
+            .replace("/usr/bin/python", sys.executable)
+            .replace("/opt/open-webui/lib/python3.14/site-packages", str(site)),
+            encoding="utf-8",
+        )
+        environment = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(state),
+            "PYTHONPATH": str(system),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "CREDENTIALS_DIRECTORY": str(credentials),
+            "VECTOR_DB": "qdrant",
+        }
+
+        def run(*command, **extra):
+            result = subprocess.run(
+                command,
+                env={**environment, **extra},
+                cwd=state,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode:
+                raise AssertionError(f"{command}: {result.stderr}")
+            return result.stdout.strip()
+
+        yield types.SimpleNamespace(
+            root=root,
+            site=site,
+            system=system,
+            state=state,
+            run=run,
+            launch=lambda *arguments, **extra: run(
+                "/bin/sh", str(wrapper), *arguments, **extra
+            ),
+        )
 
 
 def household_profile_guard(service: str) -> list[str]:
@@ -512,89 +613,168 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             ],
         )
 
-        probe = (
-            "import importlib.util, json, sys\n"
-            "def blocked():\n"
-            "    try:\n"
-            "        import orjson\n"
-            "    except ImportError:\n"
-            "        return importlib.util.find_spec('orjson') is None\n"
-            "    return False\n"
+        app = textwrap.dedent(
+            """
+            import json, multiprocessing, subprocess, sys
+            from probe import blocked
+            child = subprocess.run(
+                [sys.executable, "-c", "from probe import blocked; print(blocked())"],
+                capture_output=True, text=True, check=True).stdout.strip()
+            with multiprocessing.get_context("spawn").Pool(1) as pool:
+                spawned = pool.apply(blocked)
+            print(json.dumps([blocked(), child, spawned]))
+            """
         )
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            site, system = root / "site", root / "system"
-            for path in (site / "open_webui", system):
-                path.mkdir(parents=True)
-            (system / "orjson.py").write_text("loads = None\n", encoding="utf-8")
-            (site / "sitecustomize.py").write_text(
-                read(OPEN_WEBUI / "open-webui-sitecustomize.py"), encoding="utf-8"
-            )
-            (site / "probe.py").write_text(probe, encoding="utf-8")
-            (site / "open_webui_service_tls.py").write_text(
-                "def configure_or_exit(): pass\n", encoding="utf-8"
-            )
-            (site / "open_webui/__init__.py").write_text(
-                "import json, subprocess, sys\n"
-                "from probe import blocked\n"
-                "def app():\n"
-                "    child = subprocess.run([sys.executable, '-c',\n"
-                "        'from probe import blocked; print(blocked())'],\n"
-                "        capture_output=True, text=True, check=True).stdout.strip()\n"
-                "    print(json.dumps([blocked(), child]))\n",
-                encoding="utf-8",
-            )
-            (site / "open_webui/env.py").write_text(
-                "from probe import blocked\nVERSION = blocked()\n", encoding="utf-8"
-            )
-            credentials = root / "credentials"
-            credentials.mkdir()
-            for name in (
-                "webui-secret-key",
-                "oauth-client-info-encryption-key",
-                "oauth-session-token-encryption-key",
-                "valkey-url",
-                "qdrant-runtime-api-key",
-            ):
-                (credentials / name).write_text(name, encoding="utf-8")
-            wrapper = root / "open-webui-wrapper"
-            wrapper.write_text(
-                read(OPEN_WEBUI / "open-webui-wrapper")
-                .replace("/usr/bin/python", sys.executable)
-                .replace("/opt/open-webui/lib/python3.14/site-packages", str(site)),
-                encoding="utf-8",
-            )
-            environment = {
-                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                "PYTHONPATH": str(system),
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "CREDENTIALS_DIRECTORY": str(credentials),
-                "VECTOR_DB": "qdrant",
-            }
-
-            def run(*command):
-                result = subprocess.run(
-                    command, env=environment, capture_output=True, text=True, check=False
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                return result.stdout.strip()
-
+        with packaged_launcher(app) as launcher:
             # Control: without the block, this orjson is importable.
-            self.assertEqual(run(sys.executable, "-c", "import orjson; print('found')"), "found")
-            self.assertEqual(json.loads(run("/bin/sh", str(wrapper), "serve")), [True, "True"])
-            self.assertEqual(run("/bin/sh", str(wrapper), "--version"), "True")
+            find = "import orjson; print('found')"
+            self.assertEqual(launcher.run(sys.executable, "-c", find), "found")
+            self.assertEqual(json.loads(launcher.launch("serve")), [True, "True", True])
+            self.assertEqual(launcher.launch("--version"), "True")
+
             for name in ("open-webui-commission-admin", "open-webui-session-epoch-ledger.py"):
-                with self.subTest(helper=name):
+                helper = OPEN_WEBUI / name
+                load = f"import runpy; runpy.run_path({str(helper)!r}, run_name='helper')\n"
+                with self.subTest(helper=name, started="by python"):
+                    # Covers the helper's own entry: its first line has no effect here.
                     self.assertEqual(
-                        run(
-                            sys.executable,
-                            "-c",
-                            f"{probe}import runpy\n"
-                            f"runpy.run_path({str(OPEN_WEBUI / name)!r}, run_name='helper')\n"
-                            "print(blocked())",
+                        launcher.run(
+                            sys.executable, "-c", f"{ORJSON_PROBE}{load}print(blocked())"
                         ),
                         "True",
                     )
+                with self.subTest(helper=name, started="by its first line"):
+                    first_line = read(helper).splitlines()[0]
+                    self.assertEqual(first_line, "#!/usr/bin/python -IS")
+                    script = launcher.root / "first-line-probe"
+                    script.write_text(
+                        first_line.replace("/usr/bin/python", sys.executable)
+                        + f"\nimport sys\n{ORJSON_PROBE}"
+                        # Before the helper's own entry, then with the helper loaded.
+                        "print('orjson' in sys.modules, blocked(), sys.flags.isolated,"
+                        " sys.flags.no_site)\n"
+                        f"{load}print(blocked())\n",
+                        encoding="utf-8",
+                    )
+                    script.chmod(0o755)
+                    self.assertEqual(
+                        launcher.run(str(script)).split(),
+                        ["False", "True", "1", "1", "True"],
+                    )
+
+    def test_launcher_imports_nothing_the_service_account_can_write(self):
+        look = (
+            "import importlib.util, json\n"
+            "from probe import blocked\n"
+            "print(json.dumps([blocked(), importlib.util.find_spec('state_module') is None]))\n"
+        )
+        app = f"import subprocess, sys\n{look}subprocess.run([sys.executable, '-c', {look!r}], check=True)\n"
+        app = app.replace("subprocess.run(", "sys.stdout.flush()\nsubprocess.run(")
+        with packaged_launcher(app) as launcher:
+            user_site = Path(
+                launcher.run(
+                    sys.executable, "-c", "import site; print(site.getusersitepackages())"
+                )
+            )
+            self.assertTrue(user_site.is_relative_to(launcher.state), user_site)
+            user_site.mkdir(parents=True)
+            (user_site / "usercustomize.py").write_text(
+                "import sys\nsys.modules.pop('orjson', None)\n", encoding="utf-8"
+            )
+            (launcher.state / "state_module.py").write_text("", encoding="utf-8")
+
+            # Control: the launcher's PYTHONPATH alone lets both files in.
+            path = f"{launcher.site}:{launcher.system}"
+            self.assertEqual(
+                json.loads(launcher.run(sys.executable, "-c", look, PYTHONPATH=path)),
+                [False, False],
+            )
+            self.assertEqual(
+                [json.loads(line) for line in launcher.launch("serve").splitlines()],
+                [[True, True], [True, True]],
+            )
+            self.assertEqual(launcher.launch("--version"), "True")
+
+    def test_launcher_keeps_pydantic_monty_from_finding_a_program(self):
+        app = textwrap.dedent(
+            """
+            import json, subprocess
+            from monty_lookup import find_monty_binary
+            program = find_monty_binary()
+            try:
+                output = subprocess.run([program], capture_output=True, text=True).stdout
+            except FileNotFoundError:
+                output = None
+            print(json.dumps([program, output]))
+            """
+        )
+        absent = "/usr/lib/open-webui/monty-not-packaged"
+        private_site = os.environ.get("OPEN_WEBUI_PRIVATE_SITE")
+        lookup = (
+            read(Path(private_site) / "pydantic_monty/_binary.py")
+            if private_site
+            else MONTY_LOOKUP
+        )
+        with packaged_launcher(app) as launcher:
+            (launcher.site / "monty_lookup.py").write_text(lookup, encoding="utf-8")
+            on_path = launcher.root / "path/monty"
+            in_home = launcher.state / ".local/bin/monty"
+            for decoy in (on_path, in_home):
+                decoy.parent.mkdir(parents=True)
+                decoy.write_text("#!/bin/sh\necho decoy\n", encoding="utf-8")
+                decoy.chmod(0o755)
+            path = {"PATH": f"{on_path.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+
+            # Control: without the launcher's value, each decoy runs.
+            start = [sys.executable, "-c", "from open_webui import app; app()"]
+            python_path = {"PYTHONPATH": str(launcher.site)}
+            for decoy in (in_home, on_path):
+                self.assertEqual(
+                    json.loads(launcher.run(*start, **path, **python_path)),
+                    [str(decoy), "decoy\n"],
+                )
+                if decoy == in_home:
+                    in_home.rename(in_home.with_name("monty-aside"))
+            in_home.with_name("monty-aside").rename(in_home)
+
+            for inherited in ({}, {"MONTY_BIN": str(on_path)}, {"MONTY_BIN": ""}):
+                with self.subTest(inherited=inherited):
+                    self.assertEqual(
+                        json.loads(launcher.launch("serve", **path, **inherited)),
+                        [absent, None],
+                    )
+
+    def test_recipe_ships_no_program_of_a_private_distribution(self):
+        recipe = read(OPEN_WEBUI / "PKGBUILD")
+        cleanup = re.search(
+            r"""(?m)^  rm -rf "\$\{_site\}/bin"\n  find "\$\{_site\}" .*$""", recipe
+        )
+        self.assertIsNotNone(cleanup)
+        # Everything that adds to the private site has run by then.
+        self.assertGreater(cleanup.start(), recipe.rindex("uv pip install"))
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory)
+            modes = {
+                "bin/monty": 0o755,
+                "package/cli.py": 0o755,
+                "package/module.py": 0o644,
+                "package/native.so": 0o755,
+            }
+            for name, mode in modes.items():
+                (site / name).parent.mkdir(exist_ok=True)
+                (site / name).write_text("", encoding="utf-8")
+                (site / name).chmod(mode)
+            subprocess.run(
+                ["bash", "-euc", cleanup.group()], env={**os.environ, "_site": directory}, check=True
+            )
+            self.assertEqual(
+                {
+                    str(path.relative_to(site)): path.stat().st_mode & 0o777
+                    for path in site.rglob("*")
+                    if path.is_file()
+                },
+                {"package/cli.py": 0o644, "package/module.py": 0o644, "package/native.so": 0o755},
+            )
 
     def test_launcher_refuses_any_vector_store_but_qdrant(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -937,6 +1117,8 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             ("ENABLE_CODE_INTERPRETER", "false"),
             ("ENABLE_AUTOMATIONS", "false"),
             ("USER_PERMISSIONS_FEATURES_AUTOMATIONS", "false"),
+            ("ENABLE_PROGRAMMATIC_TOOL_CALLING", "false"),
+            ("ENABLE_TOOL_SANDBOX", "false"),
             ("VECTOR_DB", "qdrant"),
             ("QDRANT_COLLECTION_PREFIX", "open-webui-rag-v1"),
             ("ENABLE_QDRANT_MULTITENANCY_MODE", "true"),

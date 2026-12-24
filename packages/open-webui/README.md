@@ -50,10 +50,17 @@ not replace the integrated acceptance and promotion gates above.
   status 78 and a message unless `VECTOR_DB` is exactly `qdrant`, which the
   packaged defaults set; upstream's own default is `chroma`.
 - The package uses no `orjson`, whether or not the system has one. A private
-  `sitecustomize` module makes `import orjson` raise an `ImportError` in the
-  service's Python processes, and the administrator-commissioning and
-  session-epoch helpers do the same for themselves. Qdrant's client then parses
-  responses with `pydantic_core`.
+  `sitecustomize` module makes `import orjson` raise a `ModuleNotFoundError` in
+  the service's Python processes, which import nothing from the service
+  account's user site-packages or working directory. The
+  administrator-commissioning and session-epoch helpers do the same for
+  themselves and run with the standard library only. Qdrant's client then
+  parses responses with `pydantic_core`.
+- The package leaves out the command-line programs that its private Python
+  distributions carry.
+- Programs that call tools, code actions in automations, and the sandbox for
+  custom tools are not supported. The package does not include the `monty`
+  program they need, and turning them on gives an error.
 - Native RAG uses the five Qdrant collections under `open-webui-rag-v1`, an
   external reranker, and hybrid search. The packaged defaults select the
   external reranker engine, a 30-second reranker timeout, and hybrid search,
@@ -686,8 +693,10 @@ points per request.
     engine ([Packaged Boundary](#packaged-boundary)).
   - Leave out `chromadb` and what only it needs, and keep a system `orjson` out
     of the service ([Packaged Boundary](#packaged-boundary)).
+  - Leave out the private distributions' command-line programs, including
+    `monty` ([Packaged Boundary](#packaged-boundary)).
   - Select fixed releases of ten private distributions instead of the
-    versions upstream locks, each for a published advisory
+    versions in upstream's `uv.lock`, each for a published advisory
     ([Private Python closure](#private-python-closure)).
   - Freeze the frontend build, Unix-socket-only service, external-reranker
     failure boundary, automatic credential delivery, and forward-only session
@@ -873,7 +882,8 @@ The receipt binds every archive member by path, type, mode, ownership, size,
 content digest, and link target while keeping the full 28,087-member listing
 out of the repository. The inspector rejects unsafe paths, ownership or modes,
 links, duplicate members, installer metadata, externalized server providers,
-removed distributions, and package-build residue.
+removed distributions, private command-line programs, and package-build
+residue.
 Python is used for this helper because the contract depends on structured tar
 metadata and canonical JSON; it never extracts or executes package payloads.
 
@@ -883,9 +893,12 @@ those verifier bytes immutable at their versioned snapshot path. The maintained
 `arch-pkgs.open-webui.package-inspection.v3`. Version 2 added the requirement
 for `open_webui_service_tls.py` in the private Python site-packages directory.
 Version 3 also requires `sitecustomize.py` there, rejects the removed
-distributions, and lists them in `payload.removed_distributions_absent`. Use
-that maintained v3 inspector for the current candidate. The v2 inspector that
-the 0.11.4-4 validation record binds is kept at its own snapshot path. A
+distributions, and lists them in `payload.removed_distributions_absent`. It
+also checks the two helpers' first lines, and rejects any other executable
+Python file, a `bin` directory in the private site-packages directory, and
+anything at the path the launcher gives as `MONTY_BIN`. Use that maintained v3
+inspector for the current candidate. The v2 inspector that the 0.11.4-4
+validation record binds is kept at its own snapshot path. A
 changed receipt contract requires a new schema; retain any previously bound
 helper at an immutable versioned path instead of rewriting its historical
 checkpoint.

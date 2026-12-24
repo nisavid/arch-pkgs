@@ -30,10 +30,13 @@ CRITICAL_FILES = {
     "usr/lib/systemd/system/open-webui.service": (0o644, b"[Service]\n"),
     "usr/lib/sysusers.d/open-webui.conf": (0o644, b"u open-webui\n"),
     "usr/lib/tmpfiles.d/open-webui.conf": (0o644, b"d /var/lib/open-webui\n"),
-    "usr/lib/open-webui/open-webui-commission-admin": (0o755, b"#!/usr/bin/python\n"),
+    "usr/lib/open-webui/open-webui-commission-admin": (
+        0o755,
+        b"#!/usr/bin/python -IS\n",
+    ),
     "usr/lib/open-webui/open-webui-session-epoch-ledger": (
         0o755,
-        b"#!/usr/bin/python\n",
+        b"#!/usr/bin/python -IS\n",
     ),
     f"{SITE}/open_webui_service_tls.py": (0o644, b"def configure_environment(): pass\n"),
     f"{SITE}/sitecustomize.py": (0o644, b"import sys\n"),
@@ -72,7 +75,7 @@ def valid_members() -> list[tuple[tarfile.TarInfo, bytes]]:
         b"pkgbase = open-webui\n"
         b"pkgver = 0.11.0-3\n"
         b"arch = x86_64\n"
-        b"size = 203\n"
+        b"size = 211\n"
         b"builddate = 1787172442\n"
     )
     members = [
@@ -142,7 +145,7 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
             {
                 "architecture": "x86_64",
                 "build_timestamp": 1787172442,
-                "installed_size_bytes": 203,
+                "installed_size_bytes": 211,
                 "package_base": "open-webui",
                 "package_name": "open-webui",
                 "package_version": "0.11.0-3",
@@ -177,7 +180,7 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
         self.assertEqual(receipt["payload"]["frontend_entry_count"], 1)
         self.assertEqual(receipt["payload"]["directory_count"], 0)
         self.assertEqual(receipt["payload"]["regular_file_count"], 15)
-        self.assertEqual(receipt["payload"]["regular_file_bytes"], 203)
+        self.assertEqual(receipt["payload"]["regular_file_bytes"], 211)
         self.assertTrue(receipt["payload"]["installed_size_matches_pkginfo"])
         self.assertEqual(receipt["payload"]["private_distribution_count"], 0)
         self.assertEqual(
@@ -214,11 +217,11 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
             "fdf91cf245d0f5050229b5ea8ef4067c997f79f012e06a16b18e740981b395a3",
         )
         tls_helper = f"{SITE}/open_webui_service_tls.py"
-        old_size = 203 - len(CRITICAL_FILES[tls_helper][1])
+        old_size = 211 - len(CRITICAL_FILES[tls_helper][1])
         members = [
             file_info(
                 info.name,
-                body.replace(b"size = 203\n", f"size = {old_size}\n".encode()),
+                body.replace(b"size = 211\n", f"size = {old_size}\n".encode()),
             )
             if info.name == ".PKGINFO"
             else (info, body)
@@ -424,7 +427,7 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
                 if label == "identity":
                     changed = body.replace(b"pkgver = 0.11.0-3", replacement)
                 else:
-                    changed = body.replace(b"size = 203", replacement)
+                    changed = body.replace(b"size = 211", replacement)
                 members[member_index] = file_info(info.name, changed, info.mode)
                 write_archive(archive, members)
 
@@ -480,6 +483,83 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
                         result.stderr,
                     )
 
+    def test_missing_sitecustomize_fails_closed(self):
+        module = f"{SITE}/sitecustomize.py"
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "no-sitecustomize.pkg.tar"
+            write_archive(
+                archive, [item for item in valid_members() if item[0].name != module]
+            )
+            result = run_inspector(archive)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"missing critical file: {module}\n", result.stderr)
+
+    def test_unexpected_programs_fail_closed(self):
+        scripts = f"private scripts directory is present: {SITE}/bin\n"
+        absent = "usr/lib/open-webui/monty-not-packaged"
+        directory_member = tarfile.TarInfo(f"{SITE}/bin")
+        directory_member.type = tarfile.DIRTYPE
+        directory_member.mode = 0o755
+        cli = f"{SITE}/icalendar/cli.py"
+        env_python = b"#!/usr/bin/env python3\n"
+        cases = {
+            "private script": (file_info(f"{SITE}/bin/monty", b"\x7fELF", 0o755), scripts),
+            "empty scripts directory": ((directory_member, None), scripts),
+            "MONTY_BIN path": (file_info(absent, b""), f"path must not exist: {absent}\n"),
+            "module": (
+                file_info(cli, env_python, 0o755),
+                f"unexpected executable Python file: {cli}\n",
+            ),
+            "program outside the private site": (
+                file_info("usr/bin/other", b"#! /usr/bin/python3.14 -s\n", 0o755),
+                "unexpected executable Python file: usr/bin/other\n",
+            ),
+        }
+        for label, (member, message) in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
+                archive = Path(directory) / "program.pkg.tar"
+                write_archive(archive, [*valid_members(), member])
+                result = run_inspector(archive)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+        # Neither an execute bit nor a Python first line is enough alone.
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "accepted.pkg.tar"
+            members = valid_members()
+            extra = [
+                file_info(cli, env_python),
+                file_info(f"{SITE}/lxml/etree.so", b"\x7fELF", 0o755),
+            ]
+            size = 211 + sum(len(body) for _info, body in extra)
+            info, body = members[1]
+            members[1] = file_info(
+                info.name, body.replace(b"size = 211", f"size = {size}".encode())
+            )
+            write_archive(archive, [*members, *extra])
+            result = run_inspector(archive)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_helpers_must_start_isolated(self):
+        for name in (
+            "usr/lib/open-webui/open-webui-commission-admin",
+            "usr/lib/open-webui/open-webui-session-epoch-ledger",
+        ):
+            with self.subTest(helper=name), tempfile.TemporaryDirectory() as directory:
+                archive = Path(directory) / "helper.pkg.tar"
+                write_archive(
+                    archive,
+                    [
+                        file_info(name, b"#!/usr/bin/python\n", 0o755)
+                        if info.name == name
+                        else (info, body)
+                        for info, body in valid_members()
+                    ],
+                )
+                result = run_inspector(archive)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"helper has an unexpected first line: {name}\n", result.stderr)
+
     def test_names_near_a_removed_distribution_are_accepted(self):
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "near-removed.pkg.tar"
@@ -529,7 +609,7 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
                     b"pkgbase = open-webui\n"
                     b"pkgver = 0.11.0-3\n"
                     b"arch = x86_64\n"
-                    + f"size = {203 + len(dist_metadata) + len(nearby_wheel)}\n".encode()
+                    + f"size = {211 + len(dist_metadata) + len(nearby_wheel)}\n".encode()
                     + b"builddate = 1787172442\n"
                 ),
             )

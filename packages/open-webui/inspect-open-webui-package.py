@@ -34,6 +34,13 @@ CRITICAL_FILES = (
     "usr/share/licenses/open-webui/LICENSE_HISTORY",
     "usr/share/licenses/open-webui/LICENSE_NOTICE",
 )
+PYTHON_HELPERS = (
+    "usr/lib/open-webui/open-webui-commission-admin",
+    "usr/lib/open-webui/open-webui-session-epoch-ledger",
+)
+PYTHON_HELPER_FIRST_LINE = b"#!/usr/bin/python -IS\n"
+# The launcher sets MONTY_BIN to this path because nothing is installed there.
+ABSENT_MONTY_PROGRAM = "usr/lib/open-webui/monty-not-packaged"
 PROVIDER_ROOTS = {
     "accelerate": ("accelerate",),
     "av": ("av",),
@@ -97,8 +104,8 @@ def canonical_name(value: str) -> str:
     return re.sub(r"[-_.]+", "-", value).casefold()
 
 
-def sha256_stream(stream: BinaryIO) -> str:
-    digest = hashlib.sha256()
+def sha256_stream(stream: BinaryIO, already_read: bytes = b"") -> str:
+    digest = hashlib.sha256(already_read)
     for block in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(block)
     return digest.hexdigest()
@@ -406,6 +413,8 @@ def inspect_archive(path: Path) -> dict[str, object]:
     manifest_records: list[dict[str, object]] = []
     dist_metadata: list[tuple[str, bytes]] = []
     pyodide_wheels: list[dict[str, object]] = []
+    helper_first_lines: dict[str, bytes] = {}
+    python_programs: list[str] = []
 
     try:
         with tarfile.open(path, "r:*") as archive:
@@ -417,16 +426,21 @@ def inspect_archive(path: Path) -> dict[str, object]:
                     extracted = archive.extractfile(member)
                     if extracted is None:
                         raise InspectionError(f"unable to read regular member: {name}")
+                    first_line = extracted.readline(512)
+                    if name in PYTHON_HELPERS:
+                        helper_first_lines[name] = first_line
+                    elif member.mode & 0o111 and re.match(rb"#!.*python", first_line):
+                        python_programs.append(name)
                     if name in {".BUILDINFO", ".PKGINFO", ".MTREE"} or (
                         name.startswith(site_prefix)
                         and name.endswith(".dist-info/METADATA")
                     ):
-                        body = extracted.read()
+                        body = first_line + extracted.read()
                         if len(body) != member.size:
                             raise InspectionError(f"short regular member: {name}")
                         content_sha256 = hashlib.sha256(body).hexdigest()
                     else:
-                        content_sha256 = sha256_stream(extracted)
+                        content_sha256 = sha256_stream(extracted, first_line)
                     record = {
                         "mode": f"{member.mode & 0o7777:04o}",
                         "owner": "root:root",
@@ -482,6 +496,21 @@ def inspect_archive(path: Path) -> dict[str, object]:
     missing_critical = sorted(set(CRITICAL_FILES) - file_records.keys())
     if missing_critical:
         raise InspectionError(f"missing critical file: {missing_critical[0]}")
+    for name in PYTHON_HELPERS:
+        if helper_first_lines[name] != PYTHON_HELPER_FIRST_LINE:
+            raise InspectionError(f"helper has an unexpected first line: {name}")
+    if python_programs:
+        raise InspectionError(
+            f"unexpected executable Python file: {python_programs[0]}"
+        )
+    scripts = f"{site_prefix}bin"
+    if any(name == scripts or name.startswith(f"{scripts}/") for name in paths):
+        raise InspectionError(f"private scripts directory is present: {scripts}")
+    if any(
+        name == ABSENT_MONTY_PROGRAM or name.startswith(f"{ABSENT_MONTY_PROGRAM}/")
+        for name in paths
+    ):
+        raise InspectionError(f"path must not exist: {ABSENT_MONTY_PROGRAM}")
 
     builddir = parse_build_value(metadata_bodies[".BUILDINFO"], "builddir")
     startdir = parse_build_value(metadata_bodies[".BUILDINFO"], "startdir")
