@@ -56,6 +56,9 @@ not replace the integrated acceptance and promotion gates above.
   administrator-commissioning and session-epoch helpers do the same for
   themselves and run with the standard library only. Qdrant's client then
   parses responses with `pydantic_core`.
+- The package does not support installing the Python requirements that a tool or
+  function names. Leave `ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS` off, as
+  packaged.
 - The package leaves out the command-line programs that its private Python
   distributions carry.
 - Programs that call tools, code actions in automations, and the sandbox for
@@ -895,10 +898,11 @@ for `open_webui_service_tls.py` in the private Python site-packages directory.
 Version 3 also requires `sitecustomize.py` there, rejects the removed
 distributions, and lists them in `payload.removed_distributions_absent`. It
 also checks the two helpers' first lines, and rejects any other executable
-Python file, a `bin` directory in the private site-packages directory, and
-anything at the path the launcher gives as `MONTY_BIN`. Use that maintained v3
-inspector for the current candidate. The v2 inspector that the 0.11.4-4
-validation record binds is kept at its own snapshot path. A
+Python file, any executable file but a shared library in the private
+site-packages directory, a `bin` directory there, and anything at the path the
+launcher gives as `MONTY_BIN`. Use that maintained v3 inspector for the current
+candidate. The v2 inspector that the 0.11.4-4 validation record binds is kept
+at its own snapshot path. A
 changed receipt contract requires a new schema; retain any previously bound
 helper at an immutable versioned path instead of rewriting its historical
 checkpoint.

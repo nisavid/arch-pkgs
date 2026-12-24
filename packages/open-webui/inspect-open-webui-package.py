@@ -414,7 +414,7 @@ def inspect_archive(path: Path) -> dict[str, object]:
     dist_metadata: list[tuple[str, bytes]] = []
     pyodide_wheels: list[dict[str, object]] = []
     helper_first_lines: dict[str, bytes] = {}
-    python_programs: list[str] = []
+    programs: list[str] = []
 
     try:
         with tarfile.open(path, "r:*") as archive:
@@ -429,8 +429,15 @@ def inspect_archive(path: Path) -> dict[str, object]:
                     first_line = extracted.readline(512)
                     if name in PYTHON_HELPERS:
                         helper_first_lines[name] = first_line
-                    elif member.mode & 0o111 and re.match(rb"#!.*python", first_line):
-                        python_programs.append(name)
+                    elif member.mode & 0o111 and (
+                        re.match(rb"#!.*python", first_line)
+                        # Only shared libraries keep the bit in the private site.
+                        or (
+                            name.startswith(site_prefix)
+                            and not re.search(r"\.so(\.[^/]*)?$", name)
+                        )
+                    ):
+                        programs.append(name)
                     if name in {".BUILDINFO", ".PKGINFO", ".MTREE"} or (
                         name.startswith(site_prefix)
                         and name.endswith(".dist-info/METADATA")
@@ -499,13 +506,11 @@ def inspect_archive(path: Path) -> dict[str, object]:
     for name in PYTHON_HELPERS:
         if helper_first_lines[name] != PYTHON_HELPER_FIRST_LINE:
             raise InspectionError(f"helper has an unexpected first line: {name}")
-    if python_programs:
-        raise InspectionError(
-            f"unexpected executable Python file: {python_programs[0]}"
-        )
     scripts = f"{site_prefix}bin"
     if any(name == scripts or name.startswith(f"{scripts}/") for name in paths):
         raise InspectionError(f"private scripts directory is present: {scripts}")
+    if programs:
+        raise InspectionError(f"unexpected executable file: {programs[0]}")
     if any(
         name == ABSENT_MONTY_PROGRAM or name.startswith(f"{ABSENT_MONTY_PROGRAM}/")
         for name in paths

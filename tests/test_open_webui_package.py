@@ -198,7 +198,10 @@ def packaged_launcher(app: str):
             "probe.py": ORJSON_PROBE,
             "open_webui_service_tls.py": "def configure_or_exit(): pass\n",
             "open_webui/__init__.py": "def app():\n" + textwrap.indent(app, "    "),
-            "open_webui/env.py": "from probe import blocked\nVERSION = blocked()\n",
+            "open_webui/env.py": (
+                "import importlib.util\nfrom probe import blocked\n"
+                "VERSION = [blocked(), importlib.util.find_spec('state_module') is None]\n"
+            ),
         }.items():
             (site / name).write_text(text, encoding="utf-8")
         for name in (
@@ -630,7 +633,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             find = "import orjson; print('found')"
             self.assertEqual(launcher.run(sys.executable, "-c", find), "found")
             self.assertEqual(json.loads(launcher.launch("serve")), [True, "True", True])
-            self.assertEqual(launcher.launch("--version"), "True")
+            self.assertEqual(launcher.launch("--version"), "[True, True]")
 
             for name in ("open-webui-commission-admin", "open-webui-session-epoch-ledger.py"):
                 helper = OPEN_WEBUI / name
@@ -693,7 +696,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                 [json.loads(line) for line in launcher.launch("serve").splitlines()],
                 [[True, True], [True, True]],
             )
-            self.assertEqual(launcher.launch("--version"), "True")
+            self.assertEqual(launcher.launch("--version"), "[True, True]")
 
     def test_launcher_keeps_pydantic_monty_from_finding_a_program(self):
         app = textwrap.dedent(
@@ -758,7 +761,10 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                 "bin/monty": 0o755,
                 "package/cli.py": 0o755,
                 "package/module.py": 0o644,
+                "package/completion.sh": 0o755,
+                "package/LICENSE": 0o777,
                 "package/native.so": 0o755,
+                "package.libs/libnative.so.1.2": 0o755,
             }
             for name, mode in modes.items():
                 (site / name).parent.mkdir(exist_ok=True)
@@ -773,7 +779,14 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                     for path in site.rglob("*")
                     if path.is_file()
                 },
-                {"package/cli.py": 0o644, "package/module.py": 0o644, "package/native.so": 0o755},
+                {
+                    "package/cli.py": 0o644,
+                    "package/module.py": 0o644,
+                    "package/completion.sh": 0o644,
+                    "package/LICENSE": 0o666,
+                    "package/native.so": 0o755,
+                    "package.libs/libnative.so.1.2": 0o755,
+                },
             )
 
     def test_launcher_refuses_any_vector_store_but_qdrant(self):

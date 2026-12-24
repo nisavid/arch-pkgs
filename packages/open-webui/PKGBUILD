@@ -286,7 +286,7 @@ package() {
   find "${_site}" -type f -name uv_cache.json -delete
   # The package's only programs are the launcher and the two helpers.
   rm -rf "${_site}/bin"
-  find "${_site}" -type f -name '*.py' -perm /111 -exec chmod a-x {} +
+  find "${_site}" -type f -perm /111 ! -name '*.so' ! -name '*.so.*' -exec chmod a-x {} +
   install -Dm644 package.json \
     "${pkgdir}/opt/open-webui/lib/python${_pyver}/package.json"
   install -Dm644 package.json "${_site}/open_webui/package.json"

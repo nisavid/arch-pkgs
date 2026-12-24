@@ -508,11 +508,19 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
             "MONTY_BIN path": (file_info(absent, b""), f"path must not exist: {absent}\n"),
             "module": (
                 file_info(cli, env_python, 0o755),
-                f"unexpected executable Python file: {cli}\n",
+                f"unexpected executable file: {cli}\n",
+            ),
+            "shell script": (
+                file_info(f"{SITE}/tqdm/completion.sh", b"#!/usr/bin/env bash\n", 0o755),
+                f"unexpected executable file: {SITE}/tqdm/completion.sh\n",
+            ),
+            "no first line": (
+                file_info(f"{SITE}/tqdm/LICENSE", b"text\n", 0o755),
+                f"unexpected executable file: {SITE}/tqdm/LICENSE\n",
             ),
             "program outside the private site": (
                 file_info("usr/bin/other", b"#! /usr/bin/python3.14 -s\n", 0o755),
-                "unexpected executable Python file: usr/bin/other\n",
+                "unexpected executable file: usr/bin/other\n",
             ),
         }
         for label, (member, message) in cases.items():
@@ -523,13 +531,14 @@ class OpenWebUIPackageInspectionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
-        # Neither an execute bit nor a Python first line is enough alone.
+        # Shared libraries keep the bit, and a first line alone is no program.
         with tempfile.TemporaryDirectory() as directory:
             archive = Path(directory) / "accepted.pkg.tar"
             members = valid_members()
             extra = [
                 file_info(cli, env_python),
                 file_info(f"{SITE}/lxml/etree.so", b"\x7fELF", 0o755),
+                file_info(f"{SITE}/psycopg_binary.libs/libpq.so.5.18", b"\x7fELF", 0o755),
             ]
             size = 211 + sum(len(body) for _info, body in extra)
             info, body = members[1]
