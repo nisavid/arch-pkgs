@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.open_webui_household_source_fixture import (
+    RAG_PATCH_0_11_4,
     materialize_exact_open_webui_source,
 )
 
@@ -253,7 +254,7 @@ class AdminBootstrapSourceTests(unittest.TestCase):
         shutil.copytree(cls.source, cls.pristine, dirs_exist_ok=True)
         cls.patch_results = []
         for name, cwd in (
-            ("0005-require-qualified-reranking.patch", cls.source),
+            (RAG_PATCH_0_11_4, cls.source),
             ("0006-enforce-session-epoch.patch", cls.source / "backend"),
             ("0007-keep-rag-credentials-external.patch", cls.source),
             (PATCH.name, cls.source),

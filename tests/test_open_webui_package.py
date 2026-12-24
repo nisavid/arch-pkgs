@@ -30,8 +30,8 @@ def read(path: Path) -> str:
 def environment_assignments(text: str) -> dict[str, str]:
     """Parse the active assignments of a systemd EnvironmentFile.
 
-    Covers the forms these files use: comments, blank lines, plain values, and
-    double-quoted values that span lines.
+    Covers the forms these files use: comments, blank lines, plain values,
+    single-quoted values, and double-quoted values that span lines.
     """
 
     values: dict[str, str] = {}
@@ -48,6 +48,10 @@ def environment_assignments(text: str) -> dict[str, str]:
             while not value.endswith('"'):
                 value += "\n" + next(lines)
             value = value[:-1]
+        elif value.startswith("'"):
+            if value.count("'") != 2 or not value.endswith("'"):
+                raise ValueError(f"{key} is not a single-quoted value")
+            value = value[1:-1]
         if key in values:
             raise ValueError(f"{key} is assigned twice")
         values[key] = value
@@ -134,6 +138,7 @@ PACKAGED_DEFAULT_KEYS = frozenset(
         "RAG_RERANKING_ENGINE",
         "ENABLE_RAG_HYBRID_SEARCH",
         "RAG_EXTERNAL_RERANKER_TIMEOUT",
+        "DEFAULT_MODEL_METADATA",
         "REDIS_KEY_PREFIX",
         "ENABLE_STAR_SESSIONS_MIDDLEWARE",
         "WEBSOCKET_MANAGER",
@@ -762,7 +767,14 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                 "package/cli.py": 0o755,
                 "package/module.py": 0o644,
                 "package/completion.sh": 0o755,
-                "package/LICENSE": 0o777,
+                "package/LICENSE": 0o755,
+                "package/other-only": 0o641,
+                "package/group-only": 0o654,
+                "package/owner-only": 0o744,
+                "package/module.sox": 0o755,
+                "package/native.so-notes": 0o755,
+                "package.so/run": 0o755,
+                "package.so.1/run": 0o755,
                 "package/native.so": 0o755,
                 "package.libs/libnative.so.1.2": 0o755,
             }
@@ -783,7 +795,14 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                     "package/cli.py": 0o644,
                     "package/module.py": 0o644,
                     "package/completion.sh": 0o644,
-                    "package/LICENSE": 0o666,
+                    "package/LICENSE": 0o644,
+                    "package/other-only": 0o640,
+                    "package/group-only": 0o644,
+                    "package/owner-only": 0o644,
+                    "package/module.sox": 0o644,
+                    "package/native.so-notes": 0o644,
+                    "package.so/run": 0o644,
+                    "package.so.1/run": 0o644,
                     "package/native.so": 0o755,
                     "package.libs/libnative.so.1.2": 0o755,
                 },
@@ -1372,6 +1391,49 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                 setting,
             )
             self.assertEqual(prefix, f"<|im_start|>system\n{input_type}<|im_end|>\n<|im_start|>user\n")
+
+    def test_recipe_ships_the_default_tokenizer_data(self):
+        url = (
+            "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+        )
+        digest = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
+        installed = "/usr/share/open-webui/cl100k_base.tiktoken"
+        listed: dict[str, list[str]] = {"source": [], "sha256sums": []}
+        for line in read(OPEN_WEBUI / ".SRCINFO").splitlines():
+            key, _, value = line.strip().partition(" = ")
+            if key in listed:
+                listed[key].append(value)
+        self.assertEqual(len(listed["source"]), len(listed["sha256sums"]))
+        self.assertEqual(
+            dict(zip(listed["source"], listed["sha256sums"]))[url], digest
+        )
+        self.assertIn(
+            'install -Dm644 "${srcdir}/cl100k_base.tiktoken" \\\n'
+            f'    "${{pkgdir}}{installed}"',
+            read(OPEN_WEBUI / "PKGBUILD"),
+        )
+
+        # tiktoken finds an encoding in its cache under the SHA-1 of the URL.
+        cache = environment_assignments(read(OPEN_WEBUI / "open-webui.env"))[
+            "TIKTOKEN_CACHE_DIR"
+        ]
+        name = hashlib.sha1(url.encode()).hexdigest()
+        rules = read(OPEN_WEBUI / "open-webui.tmpfiles").splitlines()
+        folder = f"d {cache} 0750 open-webui open-webui -"
+        link = f"L {cache}/{name} - - - - {installed}"
+        self.assertLess(rules.index(folder), rules.index(link))
+
+        # Both closure archives are published, and neither carries the data.
+        for closure_input in (
+            "open-webui-private-requirements.lock",
+            "npm-offline-closure-manifest.json",
+            "npm-offline-closure.py",
+            "python-offline-closure.py",
+        ):
+            with self.subTest(closure_input):
+                text = read(OPEN_WEBUI / closure_input)
+                self.assertNotIn("cl100k_base", text)
+                self.assertNotIn(digest, text)
 
     def test_session_epoch_state_is_root_owned_and_outside_restore_state(self):
         tmpfiles = read(OPEN_WEBUI / "open-webui.tmpfiles")

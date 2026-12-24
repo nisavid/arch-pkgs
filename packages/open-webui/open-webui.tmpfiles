@@ -6,6 +6,8 @@ d /var/lib/open-webui/cache/huggingface 0750 open-webui open-webui -
 d /var/lib/open-webui/cache/embedding 0750 open-webui open-webui -
 d /var/lib/open-webui/cache/embedding/models 0750 open-webui open-webui -
 d /var/lib/open-webui/cache/tiktoken 0750 open-webui open-webui -
+# tiktoken looks for an encoding under the SHA-1 of its download URL.
+L /var/lib/open-webui/cache/tiktoken/9b5ad71b2ce5302211f9c61530b329a4922fc6a4 - - - - /usr/share/open-webui/cl100k_base.tiktoken
 d /var/lib/open-webui/cache/whisper 0750 open-webui open-webui -
 d /var/lib/open-webui/cache/whisper/models 0750 open-webui open-webui -
 d /var/lib/open-webui-session-epoch 0700 root root -

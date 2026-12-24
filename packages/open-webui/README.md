@@ -4,8 +4,8 @@ Disposable Arch package candidate for Open WebUI 0.14.3-1 and the fresh househol
 native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the sources,
-the private lock, the offline closures, and patches 0001–0004. Patches 0005–0012
-still target 0.11.4, so `prepare()` stops at 0005 until they are redone.
+the private lock, the offline closures, and patches 0001–0005. Patches 0006–0012
+still target 0.11.4, so `prepare()` stops at 0006 until they are redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -89,44 +89,90 @@ not replace the integrated acceptance and promotion gates above.
   `OPENAI_API_KEYS` is empty; a key set there becomes a persistent setting in
   its database. The package keeps the embedding and reranking API-key settings
   out of persistent configuration and out of the document settings form.
+- On a new instance, the packaged defaults give every model the text of the
+  files attached to a chat, through `DEFAULT_MODEL_METADATA`. An instance whose
+  database was first created without that setting keeps its stored value. There,
+  an administrator turns on "Preload files" in the admin settings, under
+  Models, Model Defaults, Model Capabilities, and saves. A model whose own
+  settings turn file context off gets tools for its files instead, and the gate
+  covers those tools. Context compaction is off in this package. If it is
+  turned on, such a model may need to be told again about a file from an
+  earlier message.
 - Qualification runs at service start and when an administrator saves the
-  document settings. After any runtime reranker fault, document RAG stays
-  closed (the authenticated `/api/v1/retrieval/health` probe returns 503)
-  until one of those requalifies it; once the provider is healthy again,
-  restart `open-webui.service`.
-- The gate covers knowledge-base content, anything attached to a model or folder
-  as knowledge, and chat attachments of any kind. For notes, it covers notes
-  attached as knowledge to the chat's model or the chat's folder. Personal data
-  outside it means only the notes, chats, and memories tools and features: a
-  note attached as knowledge only to a different model or folder, reached from
-  another chat, goes through those personal-notes features and stays outside
-  the gate. While the gate is closed, a chat with any attachment is refused
-  with the gate's 503 detail, even on a model whose file context capability is
-  off: a direct API request gets HTTP 503, and a browser chat, whose request
-  returns at once, shows the detail as the reply's error. The builtin
-  `query_*_files`, `grep_*_files`, `view_file`, and `view_knowledge_file`
-  tools, and `view_note` for a note attached as knowledge to the chat's model
-  or folder, return the same detail as a tool error before reading anything;
-  and `search_notes` omits those notes. Once it is qualified, explicitly
-  requested content is allowed whole, including full-context items and `text`,
-  `note`, `chat`, and `url` attachments, and search results are reranked. The
-  global full-context and embedding-and-retrieval bypass modes, and hybrid
-  search turned off, stay refused even when qualified: a chat with any
-  attachment is refused with the same 503 detail under any of them, whether
-  the model's file context capability is on or off.
-- When hybrid search fails for every collection with any other error, such as
-  a failed embedding or Qdrant search, the request fails with the same 503
-  detail instead of falling back to a vector search that skips the reranker.
+  document settings. If the reranker does not qualify on a save, the settings
+  are stored and the save answers with HTTP 503. After any runtime reranker
+  fault, document RAG stays closed (the authenticated
+  `/api/v1/retrieval/health` probe returns 503) until one of those requalifies
+  it; once the provider is healthy again, restart `open-webui.service`.
+- Passages that a document search returns reach a model only when the qualified
+  reranker scored them. A file that the user attaches to a chat is one the user
+  asked for, so it can go whole. The gate covers knowledge bases, folder
+  files, anything attached to a model or folder as knowledge, and the files,
+  text, and links attached to a chat. What it allows depends on its state:
+
+  | Gate | Attached files that fit | Attached files that do not fit | Folder, knowledge-base, and model-knowledge files | Document search routes, and tools that read documents |
+  | --- | --- | --- | --- | --- |
+  | Qualified | sent whole | searched and reranked | searched and reranked, unless set to the whole document | allowed; search results are reranked |
+  | Closed | sent whole, when every attached file fits | refused | refused | refused |
+  | A global mode is on | refused | refused | refused | refused |
+
+  The global modes are full context, the embedding-and-retrieval bypass, hybrid
+  search turned off, and a reranking engine other than `external`. They stay
+  refused even when the reranker is qualified. Any stored value of the first two
+  that is not empty, zero, or false counts as on. The tools that open a
+  document by name or match exact text (`view_file`, `grep_*_files`,
+  `kb_exec`, and `manage_artifact`) run only while the gate is qualified. The
+  reranker scores search results, so it does not score what these tools return.
+- A chat with a refused item is refused with the gate's 503 detail, whole, and
+  the model is not asked: a direct API request gets HTTP 503, and a browser
+  chat, whose request returns at once, shows the detail as the reply's error. A
+  refused builtin tool returns the same detail as a tool error before it reads
+  anything. The gate wraps every builtin tool where Open WebUI builds its tool
+  list, which chats, automations, and the MCP route share, and a builtin tool
+  that the package does not list is always refused. Ordinary chat works in every
+  state.
+- Notes, chats, and canvases that a user attaches or reaches through their
+  tools stay outside the gate, and so do memories, images, and audio and video
+  that the model takes as they are. A note attached as knowledge to the chat's
+  model or folder is a document: while the gate is closed, `manage_note`
+  refuses it and `search_notes` leaves it out. In any other chat, that note is
+  a personal note.
+- Attached files fit while their running total, in the order of attachment, is
+  at most one third of the model's context-compaction token threshold
+  (`compact_token_threshold` in the model's parameters or in the default model
+  parameters, or else the global threshold, 80,000 by default). Each file goes
+  whole or is searched; none is cut. Attached text that does not fit and has no
+  stored collection cannot be searched: it goes whole while the gate is
+  qualified, and is refused while it is closed. An attached file with no text,
+  such as a video that the model cannot take, adds nothing to the chat and does
+  not cause a refusal. A file whose text could not be read is refused while the
+  gate is closed. A file switched to the whole document always goes whole, and
+  counts. The files that count as attached are the ones in the server's record
+  of a saved chat, or in the request of a temporary chat.
+  - Open WebUI does not measure the threshold: an administrator declares it.
+    Declare one for each model whose context window differs from 80,000 tokens,
+    above all for a smaller one. A call that names no model gets the global
+    threshold.
+  - The count uses the tokenizer that Open WebUI uses to split documents, so
+    for a model with another tokenizer it is an estimate. The package includes
+    the data for the default encoding, `cl100k_base`. For any other encoding, an
+    operator places its data in `/var/lib/open-webui/cache/tiktoken`, and until
+    then the service counts each UTF-8 byte as one token, so fewer files go
+    whole.
+  - Context compaction stays off. If it is turned on, Open WebUI caps the same
+    threshold at its own limit, and the gate does not.
+- When a search of any collection fails, such as on a failed embedding, a
+  failed Qdrant search, or a failed prefetch of the collection for hybrid
+  search, the request fails with the same 503 detail instead of falling back
+  to a vector search without the reranker or treating the collection as empty.
   The gate stays qualified and the health probe stays 200, so the next request
-  retries; the journal records the cause. When hybrid search's prefetch of a
-  collection fails, the request also fails with the same 503 instead of
-  skipping that collection as empty, and the gate stays qualified; a
-  collection that the vector store reports missing is still skipped
-  ([#98](https://github.com/nisavid/arch-pkgs/issues/98)). In both cases, the
-  builtin `query_*_files` tools return the same detail as a tool error instead
-  of failing the chat.
+  retries; the journal records the cause. A collection that the vector store
+  reports missing is still skipped
+  ([#98](https://github.com/nisavid/arch-pkgs/issues/98)). The builtin
+  `query_*_files` tools return the detail as a tool error instead of failing
+  the chat.
 - When a search leaves no candidates to rerank, the reranker is not called and
-  the search returns nothing; the gate stays qualified. Nothing unreranked
+  the search returns nothing; the gate stays qualified. No unscored search result
   reaches chat, and closing the gate on an empty knowledge base would only
   cause an outage.
 - Before service start, an operator with Qdrant administrative authority must
@@ -822,6 +868,17 @@ The recipe binds two versioned release assets as `noextract` sources:
   members and exact identities before extraction; installation uses
   `uv --offline --no-index --require-hashes` against only that wheelhouse.
 
+The data of the default tokenizer, `cl100k_base.tiktoken`, is an ordinary
+checksummed source and is in neither archive. The package installs it read-only
+under `/usr/share/open-webui`, and `open-webui.tmpfiles` links it into the
+tokenizer cache. To check it in a built package, unpack the package and run this
+from the repository root; with the variable set, nothing is skipped:
+
+```bash
+OPEN_WEBUI_PRIVATE_SITE=<unpacked package>/opt/open-webui/lib/python3.14/site-packages \
+  python3 -m unittest tests.test_open_webui_tokenizer_data
+```
+
 The closure helpers are deterministic and reject extra, missing, unsafe, or
 digest-mismatched members. Regenerate candidate archives in disposable output
 directories, compare two independent outputs byte-for-byte, and publish only
@@ -895,17 +952,17 @@ those verifier bytes immutable at their versioned snapshot path. The maintained
 `inspect-open-webui-package.py` now emits
 `arch-pkgs.open-webui.package-inspection.v3`. Version 2 added the requirement
 for `open_webui_service_tls.py` in the private Python site-packages directory.
-Version 3 also requires `sitecustomize.py` there, rejects the removed
+Version 3 also requires `sitecustomize.py` there and the tokenizer data at
+`/usr/share/open-webui/cl100k_base.tiktoken`, rejects the removed
 distributions, and lists them in `payload.removed_distributions_absent`. It
 also checks the two helpers' first lines, and rejects any other executable
-Python file, any executable file but a shared library in the private
-site-packages directory, a `bin` directory there, and anything at the path the
-launcher gives as `MONTY_BIN`. Use that maintained v3 inspector for the current
-candidate. The v2 inspector that the 0.11.4-4 validation record binds is kept
-at its own snapshot path. A
-changed receipt contract requires a new schema; retain any previously bound
-helper at an immutable versioned path instead of rewriting its historical
-checkpoint.
+Python file, any executable file in the private site-packages directory whose
+name does not match `*.so` or `*.so.*`, a `bin` directory there, and anything
+at the path the launcher gives as `MONTY_BIN`. Use that maintained v3 inspector
+for the current candidate. The v2 inspector that the 0.11.4-4 validation record
+binds is kept at its own snapshot path. A changed receipt contract requires a
+new schema; retain any previously bound helper at an immutable versioned path
+instead of rewriting its historical checkpoint.
 
 That checkpoint does not make the package accepted: the
 integrated provider, restore, and rollback evidence of the one integrated trial

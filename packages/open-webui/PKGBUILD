@@ -65,6 +65,8 @@ source=(
   "open_webui-${pkgver}-py3-none-any.whl::https://files.pythonhosted.org/packages/06/c0/fdead379a6be2bb2a9b3af4ac1d6486e58af909b8194a9882960750020e8/open_webui-${pkgver}-py3-none-any.whl"
   "open-webui-npm-offline-closure-${pkgver}.tar.zst::https://github.com/nisavid/arch-pkgs/releases/download/${_npm_closure_release}/open-webui-npm-offline-closure-${pkgver}.tar.zst"
   "open-webui-python-offline-closure-${pkgver}-cp314-x86_64.tar.zst::https://github.com/nisavid/arch-pkgs/releases/download/${_python_closure_release}/open-webui-python-offline-closure-${pkgver}-cp314-x86_64.tar.zst"
+  # The data of Open WebUI's default tokenizer. It is in neither closure archive.
+  'https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken'
   '0001-support-python-3.14.patch'
   '0002-use-system-ml-stack.patch'
   '0003-build-frozen-frontend.patch'
@@ -108,11 +110,12 @@ sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
             '3ac23e4b582f73fafa2ad3c91a1798ede29821b1531b893c46ed701b0289a2d6'
             'af2c8817cb435930f4d90282b4bd788612c9ebca4c6af3b9e5613f287a4173cb'
             '4e7682620512a42a66c2359e65147105d5dbe0d47ddb556c8887a1011a71718d'
+            '223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7'
             '999b46aaaccd834400784274058b82e4580f86c332db2671893f1b6461aa78d8'
             '93ea39fb31845171c5e033f7b165775f973df37c01c4f221a90e972e4ec4dcea'
             'dac539913f88d0d86b6b40bd9fdf1db09fc982911f269c5825f1eb35749206e5'
             'f8edc3ac9f00ae5fd69c29732d3724a7bcd57875425d3722104071d888bfbc8c'
-            'bcfa997c7db1020a554e5d84e36d6f70c52a8470612c68ac72e98701d84f46dd'
+            '2bdae076fe7f3811b6f76d42e37e93c3890ad472f4c72c38306bfe93efa20310'
             'd587e3b193c80f27bdfbc32ff14c36adce3e9d8c287641311a5fbb7e3d046672'
             '519cee47d450a4395dcff5e88f0bc425c2d2d7ee6b163b4a67d21af20745dce3'
             '4f307f5629d085dcd64d5d586e44d53130d5aa7dae0584564e645336de949869'
@@ -122,7 +125,7 @@ sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
             'd1c7c3ca8a2cf4797303e7d16838d439bc357bc0cd769436320019445f94f286'
             'ce7a27f9d7ba521215aa6e7acee115b099e5734d3cecfbb7ffac04a56f210608'
             '021ed4fe8cccfd512be80f81b82b1cd77c0470ad77c2077f4ec08afeb03f257d'
-            '8a4118830686d9a0a5e8aa2828a560f0374ad063eb81d7483df3417ae4dcc74f'
+            '02250de65051c4211502326b2c9b7e1d440922b71328ba885a26a49631f8d8a5'
             '6745dbc61a0900aaab28f9d6eeaf1be6ff87d436472e17cdbd2821193ccb2d52'
             '9106b5e27ed458cba9412bbee2b44167952442ca8fba80a24228a12215b550bc'
             'c32df891ac78aa52e3f8fde0039c8bed15e0f1be04c50ec758d50915b8b8a845'
@@ -133,12 +136,12 @@ sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
             '6ec9842298a39f2113d7f248e39eea6eb08c27a745dd33414b2d3299c6e7399c'
             '5490285dd1c1940dddb30d66ff97463172aa6591c290bd60748d9d98a2d1338d'
             '5ac64e7824c715466556e9aa0e0cf59c3e403cbf9c1894a7b7ac9f7376f6f8eb'
-            'd9fb2f708a5a90568484e1bb80e0090c4b14baf88eda17a6407bf231e969db9f'
+            '2c758404727c1d2f4c03977c335e9e9b23c505dc1634d53a25c643446b1b3806'
             'c07f9ba10212859e2db09b0904c681375181f368aeabde8f8dc1379fa3b674dc'
             '18f8113ca4d8cdfec13500a1b53be4c154bccad89c31662c5be819e42924a2aa'
             '31ed0333e8688cc30862927d24ac0b4b81561c25b75928576bc1c4bff6bef7bf'
             '8e110af7e0d813a9d72639cf64dfd0e8892f8917d632524ad17a593d73a46c1c'
-            '3f458a27a1adb60214a0ea86254099c70a49f8873aed2254aef2ce7978133b9b'
+            'c32d9a59713b9758cfcd9e91c1fa0dddb8aa1b3b655aad6fed38e345ca36a64d'
             'd66dd652e95c38ecd21a2b0489eabcf2cde6581dd053157c74f97c414eb8923f'
             'a96e3d1e63f9fceff599ad6ee71ea2629ff681195da7cf7e974f69e5b30d98fa')
 
@@ -241,6 +244,8 @@ package() {
   install -Dm600 "${srcdir}/open-webui.env" "${pkgdir}/etc/open-webui/open-webui.env"
   install -Dm644 "${srcdir}/household.env.example" \
     "${pkgdir}/usr/share/open-webui/household.env.example"
+  install -Dm644 "${srcdir}/cl100k_base.tiktoken" \
+    "${pkgdir}/usr/share/open-webui/cl100k_base.tiktoken"
   install -Dm644 "${srcdir}/open-webui.service" \
     "${pkgdir}/usr/lib/systemd/system/open-webui.service"
   install -Dm644 "${srcdir}/open-webui-tailnet.service" \

@@ -1,194 +1,403 @@
 import ast
 import asyncio
-import builtins
-import functools
-import importlib.util
+import importlib
 import inspect
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import types
-import typing
+import time
 import unittest
 from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar
 from unittest import mock
+
+import fastapi
+import fastapi.responses
 
 from tests.open_webui_household_source_fixture import (
     materialize_exact_open_webui_source,
 )
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_DIR = REPO_ROOT / "packages" / "open-webui"
-RAG_GATE = PACKAGE_DIR / "open-webui-rag-gate.py"
-RAG_PATCH = PACKAGE_DIR / "0005-require-qualified-reranking.patch"
-# 0005 helpers in tools/builtin.py that the gated builtin tools call.
-BUILTIN_GATE_HELPERS = frozenset(
-    {
-        "_knowledge_note_ids",
-        "_rag_closed",
-        "_rag_unavailable_tool_error",
-    }
-)
-EXTERNAL_RERANKER_PREIMAGE = (
-    REPO_ROOT
-    / "tools"
-    / "fixtures"
-    / "open-webui-household"
-    / "open-webui-0.11.4-pristine-external-reranker.py"
+from tests.open_webui_rag_gate_runtime import (
+    PACKAGE_DIR,
+    PACKAGED_CONFIG,
+    RAG_GATE,
+    RAG_PATCH,
+    ChatRecord,
+    Config,
+    PatchedOpenWebUI,
+    run,
 )
 
+SAVED_CHAT = "1f0c3c1e-5b0e-4a55-9a43-0d1a4b8e7c11"
+TEMPORARY_CHAT = "temporary:fixture-session"
+GLOBAL_MODES = (
+    {"rag.full_context": True},
+    {"rag.full_context": "false"},
+    {"rag.full_context": 1},
+    {"rag.bypass_embedding_and_retrieval": True},
+    {"rag.bypass_embedding_and_retrieval": "no"},
+    {"rag.enable_hybrid_search": False},
+    {"rag.enable_hybrid_search": None},
+    {"rag.reranking_engine": ""},
+    {"rag.reranking_engine": "decisions"},
+)
+PATCHED_FILES = (
+    "backend/open_webui/main.py",
+    "backend/open_webui/retrieval/external.py",
+    "backend/open_webui/retrieval/models/external.py",
+    "backend/open_webui/retrieval/utils.py",
+    "backend/open_webui/routers/retrieval.py",
+    "backend/open_webui/tools/builtin.py",
+    "backend/open_webui/utils/middleware.py",
+    "backend/open_webui/utils/tools.py",
+)
 
-def load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"unable to load {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
+
+def attached(file_id, **fields):
+    return {"type": "file", "id": file_id, "name": f"{file_id}.md", **fields}
 
 
-class FixtureHTTPException(Exception):
-    def __init__(self, status_code, detail):
-        super().__init__(detail)
-        self.status_code = status_code
-        self.detail = detail
+def tool_spec(_function):
+    properties = {"method": {}, "image_urls": {}, "model_id": {}}
+    return {"description": "", "parameters": {"properties": properties}}
 
 
-class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
+def stored(value):
+    """The value as the database gives it back."""
+
+    return json.loads(json.dumps(value))
+
+
+def words(count, name="word"):
+    """Text that the fixture tokenizer counts as ``count`` tokens."""
+
+    return " ".join([name] * count)
+
+
+class RAGGateTestCase(unittest.TestCase):
+    """The patched modules over an in-memory chat, file store, and provider."""
+
     @classmethod
     def setUpClass(cls):
-        cls.source_temporary, cls.upstream_source = (
-            materialize_exact_open_webui_source()
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.source_temporary.cleanup()
+        cls.webui = PatchedOpenWebUI()
+        cls.addClassCleanup(cls.webui.close)
+        cls.gate = cls.webui["retrieval.rag_gate"]
+        cls.utils = cls.webui["retrieval.utils"]
+        cls.external = cls.webui["retrieval.models.external"]
+        cls.router = cls.webui["routers.retrieval"]
+        cls.middleware = cls.webui["utils.middleware"]
+        cls.tools = cls.webui["utils.tools"]
+        cls.builtin = cls.webui["tools.builtin"]
 
     def setUp(self):
-        self.gate = load_module("household_rag_gate", RAG_GATE)
+        self.gate.close_required_reranker()
+        self.addCleanup(self.gate.close_required_reranker)
+        Config.values = dict(PACKAGED_CONFIG)
+        self.utils.get_token_encoder.cache_clear()
+        self.addCleanup(self.utils.get_token_encoder.cache_clear)
+        self.user = SimpleNamespace(id="fixture-user", role="user")
+        self.request = SimpleNamespace(
+            app=SimpleNamespace(
+                state=SimpleNamespace(
+                    rf=None,
+                    EMBEDDING_FUNCTION=mock.AsyncMock(return_value=[0.1]),
+                    YOUTUBE_LOADER_TRANSLATION=None,
+                )
+            ),
+            state=SimpleNamespace(),
+        )
 
-    def exec_patched_definitions(
-        self, relative: str, names: set[str], namespace: dict
-    ) -> set[str]:
-        """Execute the named definitions, nested ones too, of one 0005-patched file."""
+        # The provider: scores the qualification pair, then self.scores.
+        self.scores = {}
+        self.reranked = []
+        self.provider_fault = None
+        self.post = mock.Mock(side_effect=self.rerank)
+        self.replace(self.external, "requests", SimpleNamespace(post=self.post))
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source_root = Path(temp_dir)
-            path = source_root / relative
-            path.parent.mkdir(parents=True)
-            shutil.copyfile(self.upstream_source / relative, path)
-            applied = subprocess.run(
-                ["git", "apply", f"--include={relative}", str(RAG_PATCH)],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=False,
+        # The vector store: collection name to chunk texts, or an error.
+        self.collections = {}
+        self.vector_store = SimpleNamespace(
+            get=mock.AsyncMock(side_effect=self.read_collection),
+            search=mock.AsyncMock(side_effect=self.read_collection),
+            supports_hybrid_search=False,
+        )
+        self.replace(self.utils, "ASYNC_VECTOR_DB_CLIENT", self.vector_store)
+        self.unreranked_search = mock.Mock(side_effect=AssertionError("unreranked"))
+        self.replace(self.utils, "query_doc", self.unreranked_search)
+        self.replace(self.router, "query_doc", self.unreranked_search)
+        self.replace(self.utils, "_bm25_search", lambda *_args: [])
+        self.replace(
+            self.utils,
+            "get_vector_db_client",
+            lambda: SimpleNamespace(get=self.read_whole_collection),
+        )
+
+        # The file records.
+        self.files = {}
+        self.file_records = SimpleNamespace(
+            get_file_by_id=mock.AsyncMock(side_effect=self.files.get),
+            get_file_metadatas_by_ids=mock.AsyncMock(return_value=[]),
+            get_owner_ids_by_file_ids=mock.AsyncMock(return_value={}),
+        )
+        for module in (
+            self.utils,
+            self.tools,
+            sys.modules["open_webui.models.files"],
+        ):
+            self.replace(module, "Files", self.file_records)
+        self.replace(
+            self.utils, "has_access_to_file", mock.AsyncMock(return_value=False)
+        )
+        self.replace(
+            self.utils,
+            "filter_accessible_collections",
+            mock.AsyncMock(side_effect=lambda names, _user, **_kwargs: set(names)),
+        )
+        self.replace(self.router, "_validate_collection_access", mock.AsyncMock())
+
+        # The chat's server record, folders, knowledge, and notes.
+        self.record = ChatRecord()
+        self.addCleanup(self.record.engine.dispose)
+        self.replace(
+            self.utils, "get_async_db_context", self.record.get_async_db_context
+        )
+        self.folder_files = {}
+        self.replace(
+            self.utils,
+            "Folders",
+            SimpleNamespace(
+                get_folder_by_id=mock.AsyncMock(side_effect=lambda folder_id: folder_id)
+            ),
+        )
+        self.replace(self.utils, "has_folder_access", mock.AsyncMock(return_value=True))
+        self.replace(
+            self.utils,
+            "get_owner_accessible_folder_files",
+            mock.AsyncMock(side_effect=lambda folder: list(self.folder_files[folder])),
+        )
+        self.replace(
+            self.utils,
+            "Knowledges",
+            SimpleNamespace(
+                get_knowledge_by_id=mock.AsyncMock(
+                    side_effect=lambda knowledge_id: SimpleNamespace(
+                        id=knowledge_id, user_id="fixture-user", meta={}
+                    )
+                )
+            ),
+        )
+        self.note_text = "personal note text"
+        note = SimpleNamespace(
+            id="note-1",
+            title="Note",
+            data={
+                "pages": [{"id": "p", "title": "P", "content": {"md": self.note_text}}]
+            },
+        )
+        self.replace(
+            self.utils,
+            "Notes",
+            SimpleNamespace(get_note_by_id=mock.AsyncMock(return_value=note)),
+        )
+        self.replace(self.utils, "has_note_access", mock.AsyncMock(return_value=True))
+
+        # One token per word, with no encoding to download.
+        self.get_encoding = mock.Mock(
+            return_value=SimpleNamespace(
+                encode=lambda text, disallowed_special: text.split()
             )
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-            parsed = ast.parse(path.read_text(encoding="utf-8"))
-            nodes: list[ast.stmt] = [
-                node
-                for node in ast.walk(parsed)
-                if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
-                and node.name in names
-            ]
-            defined = {getattr(node, "name", "") for node in nodes}
-            self.assertEqual(len(nodes), len(defined), "a name is defined twice")
-            exec(  # noqa: S102 - executes extracted definitions from the exact bound source
-                compile(
-                    ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])),
-                    str(path),
-                    "exec",
-                ),
-                namespace,
+        )
+        self.replace(
+            self.utils, "tiktoken", SimpleNamespace(get_encoding=self.get_encoding)
+        )
+
+        # Stored models, by id: their parameters.
+        self.models = {}
+        self.replace(
+            self.utils,
+            "get_model_info",
+            mock.AsyncMock(
+                side_effect=lambda _request, model_id: (
+                    SimpleNamespace(
+                        params=SimpleNamespace(model_dump=lambda: self.models[model_id])
+                    )
+                    if model_id in self.models
+                    else None
+                )
+            ),
+        )
+
+        self.generate_queries = mock.AsyncMock(side_effect=RuntimeError("no model"))
+        self.replace(self.middleware, "generate_queries", self.generate_queries)
+
+    def replace(self, target, name, value):
+        patcher = mock.patch.object(target, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    # Fixture data
+
+    def rerank(self, _url, *, json, **_kwargs):
+        documents = json["documents"]
+        if self.provider_fault is not None:
+            raise self.provider_fault
+        if tuple(documents) == tuple(self.gate.RAG_QUALIFICATION_DOCUMENTS):
+            scores = [0.9, 0.1]
+        else:
+            self.reranked.extend(documents)
+            scores = [self.scores.get(document, 0.5) for document in documents]
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "results": [
+                    {"index": index, "relevance_score": score}
+                    for index, score in enumerate(scores)
+                ]
+            },
+        )
+
+    def read_collection(self, collection_name, **_kwargs):
+        chunks = self.collections.get(collection_name)
+        if isinstance(chunks, Exception):
+            raise chunks
+        if chunks is None:
+            return None
+        return SimpleNamespace(
+            ids=[[f"{collection_name}/{index}" for index in range(len(chunks))]],
+            documents=[list(chunks)],
+            metadatas=[[{"name": collection_name} for _ in chunks]],
+            distances=[[0.0 for _ in chunks]],
+        )
+
+    def read_whole_collection(self, collection_name):
+        result = self.read_collection(collection_name)
+        if result is not None:
+            result.model_dump = lambda: {
+                "ids": result.ids,
+                "documents": result.documents,
+                "metadatas": result.metadatas,
+            }
+        return result
+
+    def add_file(self, file_id, content, owner="fixture-user"):
+        """Store a file and its one searchable chunk; return the chunk's text."""
+
+        self.files[file_id] = SimpleNamespace(
+            id=file_id,
+            filename=f"{file_id}.md",
+            user_id=owner,
+            data={"content": content},
+            meta={},
+            created_at=1,
+            updated_at=1,
+        )
+        chunk = f"chunk of {file_id}"
+        self.collections[f"file-{file_id}"] = [chunk]
+        return chunk
+
+    # Actions
+
+    def qualify(self):
+        run(self.router.load_reranking_model(self.request.app))
+
+    def metadata(self, files, *, merged=(), chat_id=TEMPORARY_CHAT, params=None):
+        """The chat's metadata: files the user attached, then merged ones."""
+
+        return {
+            "chat_id": chat_id,
+            "model_id": "chat",
+            "params": params or {},
+            "attached_items": run(self.utils.get_attached_items(files, chat_id)),
+            "files": [*files, *merged],
+        }
+
+    def chat(self, files, **options):
+        """Answer one chat turn; return the document texts sent, in order."""
+
+        return self.send(self.metadata(files, **options))
+
+    def send(self, metadata):
+        body = {
+            "metadata": metadata,
+            "messages": [{"role": "user", "content": "private query"}],
+            "model": "chat",
+        }
+        _, flags = run(
+            self.middleware.chat_completion_files_handler(
+                self.request, body, {"__event_emitter__": mock.AsyncMock()}, self.user
             )
-        return defined
+        )
+        return [text for source in flags["sources"] for text in source["document"]]
+
+    def assert_refused(self, action, *args, **kwargs):
+        with self.assertRaises(self.gate.RAGUnavailableError) as refused:
+            action(*args, **kwargs)
+        self.assertEqual(refused.exception.status_code, 503)
+        self.assertEqual(str(refused.exception), self.gate.RAG_UNAVAILABLE_DETAIL)
+        return refused.exception
+
+    def assert_503(self, awaitable):
+        with self.assertRaises(fastapi.HTTPException) as refused:
+            run(awaitable)
+        self.assertEqual(refused.exception.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(refused.exception.detail, self.gate.RAG_UNAVAILABLE_DETAIL)
+
+    def assert_tool_refused(self, result):
+        self.assertEqual(
+            json.loads(result),
+            {
+                "error": self.gate.RAG_UNAVAILABLE_DETAIL,
+                "status": HTTPStatus.SERVICE_UNAVAILABLE,
+            },
+        )
+
+
+class OpenWebUIHouseholdRAGGateTests(RAGGateTestCase):
+    # The gate and its reranker
 
     def test_required_gate_starts_closed_and_only_semantic_qualification_reopens(self):
-        self.gate.configure_required_reranker(True)
-
-        with self.assertRaises(self.gate.RAGUnavailableError) as missing:
-            self.gate.require_required_reranker(None)
-        self.assertEqual(missing.exception.status_code, 503)
-        self.assertEqual(str(missing.exception), self.gate.RAG_UNAVAILABLE_DETAIL)
-
-        marker = object()
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        self.gate.require_required_reranker(marker)
-
-    def test_package_required_reranker_cannot_be_reconfigured_as_optional(self):
-        marker = object()
-        self.gate.configure_required_reranker(True)
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        self.gate.require_required_reranker(marker)
-
-        self.gate.configure_required_reranker(False)
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            self.gate.require_required_reranker(marker)
-
-        # The closed RAG boundary still does not participate in ordinary chat.
-        self.gate.require_file_rag_ready([], None)
-
-        self.gate.close_required_reranker()
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            self.gate.require_required_reranker(marker)
-
-        # Reconfiguration is not a readiness shortcut.
-        self.gate.configure_required_reranker(True)
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            self.gate.require_required_reranker(marker)
-
-        for invalid in ([0.1, 0.9], [0.1], [math.nan, 0.1]):
-            with (
-                self.subTest(invalid=invalid),
-                self.assertRaises(self.gate.RAGUnavailableError),
-            ):
-                self.gate.qualify_required_reranker(invalid)
-
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        self.gate.require_required_reranker(marker)
-
-    def test_required_closed_rag_does_not_block_no_file_chat_but_refuses_file_bypasses(
-        self,
-    ):
-        self.gate.configure_required_reranker(True)
-
-        # The handler policy returns before consulting RAG for an ordinary chat.
-        self.gate.require_file_rag_ready([], None)
-
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            self.gate.require_file_rag_ready([{"type": "file"}], object())
-
-        reranker = object()
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        self.gate.require_file_rag_ready([{"type": "file"}], reranker)
-
-        # Qualification cannot turn an explicit no-rerank mode into a safe path.
-        unsafe_modes = (
-            {"full_context": True},
-            {"hybrid_search": False},
-            {"bypass_embedding_and_retrieval": True},
-        )
-        for mode in unsafe_modes:
-            with (
-                self.subTest(mode=mode),
-                self.assertRaises(self.gate.RAGUnavailableError),
-            ):
-                self.gate.require_file_rag_ready(
-                    [{"type": "file"}],
-                    reranker,
-                    **mode,
+        reranker = self.utils.get_external_reranker(Config.values)
+        self.assert_refused(self.gate.require_required_reranker, None)
+        self.assert_refused(self.gate.require_required_reranker, reranker)
+        for invalid in ([0.1, 0.9], [0.1], [math.nan, 0.1], [0.5, 0.5]):
+            with self.subTest(invalid=invalid):
+                self.assert_refused(
+                    self.gate.qualify_required_reranker, invalid, reranker.rag_identity
                 )
+                self.assert_refused(self.gate.require_required_reranker, reranker)
+
+        self.gate.qualify_required_reranker([0.91, 0.08], reranker.rag_identity)
+        self.gate.require_required_reranker(reranker)
+        # An invalid qualification also closes a gate that was open.
+        self.assert_refused(
+            self.gate.qualify_required_reranker, [0.1, 0.9], reranker.rag_identity
+        )
+        self.assert_refused(self.gate.require_required_reranker, reranker)
+
+    def test_only_the_reranker_that_qualified_passes(self):
+        self.qualify()
+        ready = self.utils.require_app_document_retrieval
+        run(ready(self.request.app))
+        self.assert_refused(self.gate.require_required_reranker, None)
+        self.assert_refused(self.gate.require_required_reranker, object())
+        for setting in ("url", "api_key"):
+            key = f"rag.external_reranker_{setting}"
+            with (
+                self.subTest(setting=setting),
+                mock.patch.dict(Config.values, {key: "changed"}),
+            ):
+                self.assert_refused(run, ready(self.request.app))
+        with mock.patch.dict(Config.values, {"rag.reranking_model": "changed"}):
+            self.assert_refused(run, ready(self.request.app))
+        # A changed timeout is still the same reranker.
+        with mock.patch.dict(Config.values, {"rag.external_reranker_timeout": "2.5"}):
+            run(ready(self.request.app))
 
     def test_external_results_require_exact_indices_cardinality_and_finite_scores(self):
         self.assertEqual(
@@ -201,1583 +410,927 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
             ),
             [0.8, 0.2],
         )
-
-        invalid_results = (
-            [{"index": 0, "relevance_score": 0.8}],
-            [
-                {"index": 0, "relevance_score": 0.8},
-                {"index": 0, "relevance_score": 0.2},
-            ],
-            [
-                {"index": 0, "relevance_score": 0.8},
-                {"index": 2, "relevance_score": 0.2},
-            ],
-            [
-                {"index": 0, "relevance_score": 0.8},
-                {"index": 1, "relevance_score": math.inf},
-            ],
+        first = {"index": 0, "relevance_score": 0.8}
+        for results in (
+            None,
+            [first],
+            [first, {"index": 0, "relevance_score": 0.2}],
+            [first, {"index": 2, "relevance_score": 0.2}],
+            [first, {"index": 1, "relevance_score": math.inf}],
             [
                 {"index": True, "relevance_score": 0.8},
                 {"index": 1, "relevance_score": 0.2},
             ],
-        )
-        for results in invalid_results:
-            with (
-                self.subTest(results=results),
-                self.assertRaises(self.gate.RAGUnavailableError),
-            ):
-                self.gate.validate_external_rerank_results(results, 2)
-
-    def test_chat_handler_refuses_required_rag_before_query_or_source_work(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source_root = Path(temp_dir)
-            middleware_path = (
-                source_root / "backend" / "open_webui" / "utils" / "middleware.py"
-            )
-            middleware_path.parent.mkdir(parents=True)
-            shutil.copyfile(
-                self.upstream_source / "backend/open_webui/utils/middleware.py",
-                middleware_path,
-            )
-            applied = subprocess.run(
-                [
-                    "git",
-                    "apply",
-                    "--include=backend/open_webui/utils/middleware.py",
-                    str(RAG_PATCH),
-                ],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-
-            parsed = ast.parse(middleware_path.read_text(encoding="utf-8"))
-            handler_node = next(
-                node
-                for node in parsed.body
-                if isinstance(node, ast.AsyncFunctionDef)
-                and node.name == "chat_completion_files_handler"
-            )
-
-            class FixtureConfig:
-                values: ClassVar[dict] = {}
-
-                @classmethod
-                async def get_many(cls, *keys):
-                    return {key: cls.values.get(key) for key in keys}
-
-            namespace = {
-                "Config": FixtureConfig,
-                "RAGUnavailableError": self.gate.RAGUnavailableError,
-                "Request": object,
-                "UserModel": object,
-                "require_file_rag_ready": self.gate.require_file_rag_ready,
-            }
-            exec(  # noqa: S102 - executes one extracted function from the exact bound source
-                compile(
-                    ast.fix_missing_locations(
-                        ast.Module(body=[handler_node], type_ignores=[])
-                    ),
-                    str(middleware_path),
-                    "exec",
-                ),
-                namespace,
-            )
-            handler = namespace["chat_completion_files_handler"]
-            request = SimpleNamespace(
-                app=SimpleNamespace(
-                    state=SimpleNamespace(
-                        RERANKING_FUNCTION=lambda *_args, **_kwargs: []
-                    )
-                )
-            )
-            emitter = mock.AsyncMock()
-
-            self.gate.configure_required_reranker(True)
-            ordinary = asyncio.run(
-                handler(
-                    request,
-                    {"metadata": {}, "messages": [], "model": "chat"},
-                    {"__event_emitter__": emitter},
-                    object(),
-                )
-            )
-            self.assertEqual(ordinary[1], {"sources": []})
-
-            generate_queries = mock.AsyncMock()
-            source_lookup = mock.AsyncMock()
-            namespace["generate_queries"] = generate_queries
-            namespace["get_sources_from_items"] = source_lookup
-            attached = {
-                "metadata": {"files": [{"type": "file"}]},
-                "messages": [{"role": "user", "content": "private query"}],
-                "model": "chat",
-            }
-
-            modes = (
-                {"closed": True},
-                {"rag.enable_hybrid_search": False},
-                {"rag.full_context": True},
-                {"rag.bypass_embedding_and_retrieval": True},
-            )
-            for mode in modes:
-                with self.subTest(mode=mode):
-                    self.gate.configure_required_reranker(True)
-                    if not mode.get("closed"):
-                        self.gate.qualify_required_reranker([0.91, 0.08])
-                    FixtureConfig.values = {
-                        "rag.enable_hybrid_search": True,
-                        "rag.full_context": False,
-                        "rag.bypass_embedding_and_retrieval": False,
-                        **{
-                            key: value for key, value in mode.items() if key != "closed"
-                        },
-                    }
-                    with self.assertRaises(self.gate.RAGUnavailableError):
-                        asyncio.run(
-                            handler(
-                                request,
-                                attached,
-                                {"__event_emitter__": emitter},
-                                object(),
-                            )
-                        )
-
-            generate_queries.assert_not_awaited()
-            source_lookup.assert_not_awaited()
-
-    def test_failed_startup_qualification_keeps_chat_up_and_health_probe_503(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source_root = Path(temp_dir)
-            router_path = (
-                source_root / "backend" / "open_webui" / "routers" / "retrieval.py"
-            )
-            router_path.parent.mkdir(parents=True)
-            shutil.copyfile(
-                self.upstream_source / "backend/open_webui/routers/retrieval.py",
-                router_path,
-            )
-            applied = subprocess.run(
-                [
-                    "git",
-                    "apply",
-                    "--include=backend/open_webui/routers/retrieval.py",
-                    str(RAG_PATCH),
-                ],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-
-            parsed = ast.parse(router_path.read_text(encoding="utf-8"))
-            health_node = next(
-                node
-                for node in parsed.body
-                if isinstance(node, ast.AsyncFunctionDef)
-                and node.name == "get_rag_health"
-            )
-            health_node.decorator_list = []
-
-            namespace = {
-                "Depends": lambda _dependency: None,
-                "get_verified_user": object(),
-                "HTTPException": FixtureHTTPException,
-                "RAGUnavailableError": self.gate.RAGUnavailableError,
-                "Request": object,
-                "require_required_reranker": self.gate.require_required_reranker,
-            }
-            exec(  # noqa: S102 - executes one extracted function from the exact bound source
-                compile(
-                    ast.fix_missing_locations(
-                        ast.Module(body=[health_node], type_ignores=[])
-                    ),
-                    str(router_path),
-                    "exec",
-                ),
-                namespace,
-            )
-            health = namespace["get_rag_health"]
-            request = SimpleNamespace(
-                app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=None))
-            )
-
-            self.gate.configure_required_reranker(True)
-            with self.assertRaises(self.gate.RAGUnavailableError):
-                self.gate.qualify_required_reranker([0.1, 0.9])
-
-            # Startup is intentionally degraded, not failed: no-file chat stays outside RAG.
-            self.gate.require_file_rag_ready([], None)
-            with self.assertRaises(FixtureHTTPException) as unavailable:
-                asyncio.run(health(request, object()))
-            self.assertEqual(
-                unavailable.exception.status_code, HTTPStatus.SERVICE_UNAVAILABLE
-            )
-            self.assertEqual(
-                unavailable.exception.detail, self.gate.RAG_UNAVAILABLE_DETAIL
-            )
-
-            self.gate.qualify_required_reranker([0.91, 0.08])
-            request.app.state.RERANKING_FUNCTION = object()
-            self.assertEqual(
-                asyncio.run(health(request, object())),
-                {"status": "qualified"},
-            )
-
-    def test_builtin_chunk_queries_return_the_same_stable_rag_error(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source_root = Path(temp_dir)
-            builtin_path = (
-                source_root / "backend" / "open_webui" / "tools" / "builtin.py"
-            )
-            builtin_path.parent.mkdir(parents=True)
-            shutil.copyfile(
-                self.upstream_source / "backend/open_webui/tools/builtin.py",
-                builtin_path,
-            )
-            applied = subprocess.run(
-                [
-                    "git",
-                    "apply",
-                    "--include=backend/open_webui/tools/builtin.py",
-                    str(RAG_PATCH),
-                ],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-
-            parsed = ast.parse(builtin_path.read_text(encoding="utf-8"))
-            function_nodes: list[ast.stmt] = [
-                node
-                for node in parsed.body
-                if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef))
-                and node.name
-                in {"query_chat_files", "query_knowledge_files"} | BUILTIN_GATE_HELPERS
-            ]
-            namespace = {
-                # 0.11.4 serializes through JSONCodec, which is stdlib json
-                # unless ENABLE_ORJSON is set.
-                "JSONCodec": __import__("json"),
-                "log": mock.Mock(),
-                "Optional": __import__("typing").Optional,
-                "RAG_UNAVAILABLE_DETAIL": self.gate.RAG_UNAVAILABLE_DETAIL,
-                "RAGUnavailableError": self.gate.RAGUnavailableError,
-                "Request": object,
-                "require_required_reranker": self.gate.require_required_reranker,
-            }
-            exec(  # noqa: S102 - executes extracted functions from the exact bound source
-                compile(
-                    ast.fix_missing_locations(
-                        ast.Module(body=function_nodes, type_ignores=[])
-                    ),
-                    str(builtin_path),
-                    "exec",
-                ),
-                namespace,
-            )
-
-            # A qualified gate lets both tools reach retrieval, which then fails.
-            self.gate.configure_required_reranker(True)
-            self.gate.qualify_required_reranker([0.91, 0.08])
-            request = SimpleNamespace(
-                app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object()))
-            )
-            user = {"id": "fixture-user", "role": "user"}
-            expected = {
-                "error": self.gate.RAG_UNAVAILABLE_DETAIL,
-                "status": HTTPStatus.SERVICE_UNAVAILABLE,
-            }
-            original_import = builtins.__import__
-
-            for function_name, blocked_import, kwargs in (
-                (
-                    "query_chat_files",
-                    "open_webui.retrieval.utils",
-                    {"__files__": [{"type": "file", "id": "fixture-file"}]},
-                ),
-                (
-                    "query_knowledge_files",
-                    "open_webui.models.access_grants",
-                    {},
-                ),
-            ):
-                with self.subTest(function=function_name):
-
-                    def guarded_import(
-                        name, *args, _blocked_import=blocked_import, **import_kwargs
-                    ):
-                        if name == _blocked_import:
-                            raise self.gate.RAGUnavailableError()
-                        return original_import(name, *args, **import_kwargs)
-
-                    with mock.patch("builtins.__import__", side_effect=guarded_import):
-                        result = asyncio.run(
-                            namespace[function_name](
-                                "private query",
-                                __request__=request,
-                                __user__=user,
-                                **kwargs,
-                            )
-                        )
-                    self.assertEqual(__import__("json").loads(result), expected)
-
-    def test_patch_is_bound_to_exact_source_and_covers_every_fail_open_path(self):
-        patch = RAG_PATCH.read_text(encoding="utf-8")
-        self.assertIn(
-            "Open WebUI commit: 8bd8b4fac5e059578ac0c74b3c18d11139f88b7d", patch
-        )
-        self.assertIn(
-            "Open WebUI 0.11.4 sdist SHA-256: "
-            "1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0",
-            patch,
-        )
-
-        for path in (
-            "backend/open_webui/retrieval/models/external.py",
-            "backend/open_webui/retrieval/utils.py",
-            "backend/open_webui/utils/middleware.py",
-            "backend/open_webui/tools/builtin.py",
-            "backend/open_webui/routers/retrieval.py",
-            "backend/open_webui/main.py",
         ):
-            with self.subTest(path=path):
-                self.assertIn(f"diff --git a/{path} b/{path}", patch)
-
-        self.assertNotIn(
-            "\n+            log.info(f'ExternalReranker:predict:query", patch
-        )
-        self.assertGreaterEqual(
-            patch.count("except RAGUnavailableError:\n+            raise"), 3
-        )
-        self.assertIn("require_safe_retrieval_mode(", patch)
-        self.assertIn("status_code=RAGUnavailableError.status_code", patch)
-        self.assertIn("'status': RAGUnavailableError.status_code", patch)
-        self.assertIn("@router.get('/health')", patch)
-        self.assertIn("async def get_rag_health(", patch)
-        main_patch = patch.split(
-            "diff --git a/backend/open_webui/main.py", 1
-        )[1].split("diff --git", 1)[0]
-        self.assertEqual(main_patch.count("RAGUnavailableError.status_code"), 2)
-        self.assertIn(
-            "+            if isinstance(e, RAGUnavailableError):\n"
-            "+                raise HTTPException(\n"
-            "+                    status_code=RAGUnavailableError.status_code,",
-            main_patch,
-        )
-        middleware_patch = patch.split(
-            "diff --git a/backend/open_webui/utils/middleware.py", 1
-        )[1].split("diff --git", 1)[0]
-        self.assertIn(
-            "+        # Refuse unavailable or no-rerank modes before query generation.",
-            middleware_patch,
-        )
+            with self.subTest(results=results):
+                self.assert_refused(
+                    self.gate.validate_external_rerank_results, results, 2
+                )
 
     def test_external_reranker_qualifies_then_latches_closed_on_runtime_fault(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source_root = Path(temp_dir)
-            external_path = (
-                source_root
-                / "backend"
-                / "open_webui"
-                / "retrieval"
-                / "models"
-                / "external.py"
-            )
-            external_path.parent.mkdir(parents=True)
-            shutil.copyfile(EXTERNAL_RERANKER_PREIMAGE, external_path)
+        self.qualify()
+        reranker = self.utils.get_external_reranker(Config.values)
+        self.assertEqual(reranker.predict([("query", "document")]), [0.5])
+        self.assertEqual(self.post.call_args.kwargs["timeout"], 30.0)
 
-            applied = subprocess.run(
-                [
-                    "git",
-                    "apply",
-                    "--include=backend/open_webui/retrieval/models/external.py",
-                    str(RAG_PATCH),
-                ],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.provider_fault = OSError("connection refused")
+        self.assert_refused(reranker.predict, [("query", "document")])
+        self.provider_fault = None
+        calls = self.post.call_count
+        self.assert_refused(reranker.predict, [("query", "document")])
+        # The closed gate refuses without touching the provider.
+        self.assertEqual(self.post.call_count, calls)
+        self.qualify()
+        self.assertEqual(reranker.predict([("query", "document")]), [0.5])
 
-            open_webui = types.ModuleType("open_webui")
-            open_webui.__path__ = []
-            env = types.ModuleType("open_webui.env")
-            env.ENABLE_FORWARD_USER_INFO_HEADERS = False
-            env.REQUESTS_VERIFY = True
-            base = types.ModuleType("open_webui.retrieval.models.base_reranker")
-            base.BaseReranker = object
-            headers = types.ModuleType("open_webui.utils.headers")
-            headers.include_user_info_headers = lambda value, _user: value
+    def test_a_failed_rerank_closes_the_gate_for_its_own_reranker_only(self):
+        def replace_reranker_then_fail(*_args, **_kwargs):
+            Config.values["rag.external_reranker_url"] = "http://127.0.0.1:9000/new"
+            self.qualify()
+            raise self.gate.RAGUnavailableError()
 
-            gate_name = "open_webui.retrieval.rag_gate"
-            gate = load_module(gate_name, RAG_GATE)
-
-            good_response = mock.Mock()
-            good_response.raise_for_status.return_value = None
-            good_response.json.return_value = {
-                "results": [
-                    {"index": 0, "relevance_score": 0.9},
-                    {"index": 1, "relevance_score": 0.1},
-                ]
-            }
-            malformed_response = mock.Mock()
-            malformed_response.raise_for_status.return_value = None
-            malformed_response.json.return_value = {
-                "results": [{"index": 1, "relevance_score": 0.9}]
-            }
-
-            with mock.patch.dict(
-                sys.modules,
-                {
-                    "open_webui": open_webui,
-                    "open_webui.env": env,
-                    "open_webui.retrieval.models.base_reranker": base,
-                    "open_webui.retrieval.rag_gate": gate,
-                    "open_webui.utils.headers": headers,
-                },
-            ):
-                external = load_module("patched_external_reranker", external_path)
-                with mock.patch.object(
-                    external.requests,
-                    "post",
-                    side_effect=[good_response, malformed_response],
-                ) as post:
-                    reranker = external.ExternalReranker(
-                        api_key="fixture-key",
-                        url="http://127.0.0.1:9000/v1/rerank",
-                        model="zerank-2-GGUF",
-                        timeout=12.0,
+        candidate = SimpleNamespace(page_content="text", metadata={})
+        for path in ("predict", "compressor"):
+            with self.subTest(path=path):
+                Config.values = dict(PACKAGED_CONFIG)
+                self.qualify()
+                old = self.utils.get_external_reranker(Config.values)
+                if path == "predict":
+                    with mock.patch.object(
+                        old, "_predict", side_effect=replace_reranker_then_fail
+                    ):
+                        self.assert_refused(old.predict, [("query", "document")])
+                else:
+                    rerank = mock.Mock(side_effect=replace_reranker_then_fail)
+                    rerank.rag_identity = old.rag_identity
+                    compressor = self.utils.RerankCompressor(
+                        embedding_function=None,
+                        top_n=3,
+                        reranking_function=rerank,
+                        r_score=0.0,
                     )
-                    reranker.qualify()
-                    with self.assertRaises(gate.RAGUnavailableError):
-                        reranker.predict([("query", "document")])
-                    with self.assertRaises(gate.RAGUnavailableError):
-                        reranker.predict([("query", "document")])
+                    self.assert_refused(
+                        run, compressor.acompress_documents([candidate], "query")
+                    )
+                self.assert_refused(self.gate.require_required_reranker, old)
+                new = self.utils.get_external_reranker(Config.values)
+                self.gate.require_required_reranker(new)
 
-            # The closed latch rejects the third request without touching the provider.
-            self.assertEqual(post.call_count, 2)
+    def test_a_malformed_provider_answer_raises_and_closes_the_gate(self):
+        for answer in ([], {}, {"results": [{"index": 1, "relevance_score": 0.9}]}):
+            with self.subTest(answer=answer):
+                self.qualify()
+                reranker = self.utils.get_external_reranker(Config.values)
+                response = SimpleNamespace(
+                    raise_for_status=lambda: None, json=lambda answer=answer: answer
+                )
+                with mock.patch.object(
+                    self.external,
+                    "requests",
+                    SimpleNamespace(post=lambda *_a, **_k: response),
+                ):
+                    self.assert_refused(reranker.predict, [("query", "document")])
+                self.assert_refused(self.gate.require_required_reranker, reranker)
 
-        for timeout in (None, 0, -1, math.inf, math.nan, True):
+    def test_a_reranker_without_a_finite_timeout_never_qualifies(self):
+        for timeout in (None, "", "0", 0, -1, math.inf, "nan", True):
             with (
                 self.subTest(timeout=timeout),
-                self.assertRaises((ValueError, gate.RAGUnavailableError)),
+                mock.patch.dict(
+                    Config.values, {"rag.external_reranker_timeout": timeout}
+                ),
             ):
-                external.ExternalReranker(
-                    api_key="fixture-key",
-                    timeout=timeout,
-                )
+                self.assert_refused(self.qualify)
+        self.post.assert_not_called()
 
     def test_empty_rerank_candidates_return_nothing_and_keep_the_gate_open(self):
-        # Since 0.11.4, RerankCompressor returns [] for an empty candidate
-        # list before it consults the reranker, so an empty retrieval yields
-        # no content and no longer closes the qualified gate. Real candidates
-        # still pass only with valid reranker scores, or close the gate.
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source_root = Path(temp_dir)
-            relative = "backend/open_webui/retrieval/utils.py"
-            utils_path = source_root / relative
-            utils_path.parent.mkdir(parents=True)
-            shutil.copyfile(self.upstream_source / relative, utils_path)
-            applied = subprocess.run(
-                ["git", "apply", f"--include={relative}", str(RAG_PATCH)],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-
-            parsed = ast.parse(utils_path.read_text(encoding="utf-8"))
-            compressor_node = next(
-                node
-                for node in parsed.body
-                if isinstance(node, ast.ClassDef) and node.name == "RerankCompressor"
-            )
-
-            class CompressorFields:
-                def __init__(self, **fields):
-                    for name, value in fields.items():
-                        setattr(self, name, value)
-
-            typing_module = __import__("typing")
-            namespace = {
-                "Any": typing_module.Any,
-                "BaseDocumentCompressor": CompressorFields,
-                "Callbacks": typing_module.Any,
-                "Document": SimpleNamespace,
-                "RAGUnavailableError": self.gate.RAGUnavailableError,
-                "Sequence": typing_module.Sequence,
-                "asyncio": asyncio,
-                "close_required_reranker": self.gate.close_required_reranker,
-                "operator": __import__("operator"),
-                "validate_rerank_scores": self.gate.validate_rerank_scores,
-            }
-            exec(  # noqa: S102 - executes one extracted class from the exact bound source
-                compile(
-                    ast.fix_missing_locations(
-                        ast.Module(body=[compressor_node], type_ignores=[])
-                    ),
-                    str(utils_path),
-                    "exec",
-                ),
-                namespace,
-            )
-
-        reranked_batches = []
-
-        def malformed_reranker(query, documents):
-            reranked_batches.append(list(documents))
-            return []
-
-        compressor = namespace["RerankCompressor"](
-            embedding_function=None,
-            top_n=3,
-            reranking_function=malformed_reranker,
-            r_score=0.0,
+        self.qualify()
+        rerank = mock.Mock(return_value=[])
+        rerank.rag_identity = self.utils.get_external_reranker(
+            Config.values
+        ).rag_identity
+        compressor = self.utils.RerankCompressor(
+            embedding_function=None, top_n=3, reranking_function=rerank, r_score=0.0
         )
-        marker = object()
-        self.gate.configure_required_reranker(True)
-        self.gate.qualify_required_reranker([0.91, 0.08])
+        self.assertEqual(run(compressor.acompress_documents([], "query")), [])
+        rerank.assert_not_called()
+        self.gate.require_required_reranker(rerank)
 
-        self.assertEqual(asyncio.run(compressor.acompress_documents([], "query")), [])
-        self.assertEqual(reranked_batches, [])
-        self.gate.require_required_reranker(marker)
+        # Real candidates pass only with one valid score each.
+        candidate = SimpleNamespace(page_content="unscored text", metadata={})
+        self.assert_refused(run, compressor.acompress_documents([candidate], "query"))
+        self.assert_refused(self.gate.require_required_reranker, rerank)
 
-        candidate = SimpleNamespace(page_content="unreranked text", metadata={})
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            asyncio.run(compressor.acompress_documents([candidate], "query"))
-        self.assertEqual(reranked_batches, [[candidate]])
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            self.gate.require_required_reranker(marker)
+    def test_the_compressor_refuses_to_run_without_the_qualified_reranker(self):
+        self.qualify()
+        embedding = mock.AsyncMock()
+        candidate = SimpleNamespace(page_content="unscored text", metadata={})
+        for reranking_function in (None, lambda _query, _documents: [1.0]):
+            compressor = self.utils.RerankCompressor(
+                embedding_function=embedding,
+                top_n=3,
+                reranking_function=reranking_function,
+                r_score=0.0,
+            )
+            self.assert_refused(
+                run, compressor.acompress_documents([candidate], "query")
+            )
+        embedding.assert_not_awaited()
+
+    # Startup, settings, and health
+
+    def health(self):
+        return self.router.get_rag_health(self.request, self.user)
+
+    def test_failed_startup_qualification_keeps_chat_up_and_health_probe_503(self):
+        self.provider_fault = OSError("connection refused")
+        self.assert_refused(self.qualify)
+        # Ordinary chat is outside the gate.
+        self.assertEqual(self.chat([]), [])
+        self.assert_503(self.health())
+
+        self.provider_fault = None
+        self.qualify()
+        self.assertEqual(run(self.health()), {"status": "qualified"})
+        for mode in GLOBAL_MODES:
+            with self.subTest(mode=mode), mock.patch.dict(Config.values, mode):
+                self.assert_503(self.health())
+
+    def test_health_route_is_registered_for_signed_in_users(self):
+        route = next(
+            route for route in self.router.router.routes if route.path == "/health"
+        )
+        self.assertEqual(route.methods, {"GET"})
+        self.assertIn(
+            self.router.get_verified_user,
+            [dependency.call for dependency in route.dependant.dependencies],
+        )
+
+    def test_no_model_or_another_engine_leaves_the_gate_closed(self):
+        for settings in (
+            {"rag.reranking_model": ""},
+            {"rag.reranking_engine": "decisions"},
+            {"rag.enable_hybrid_search": False},
+            {"rag.bypass_embedding_and_retrieval": True},
+        ):
+            self.qualify()
+            calls = self.post.call_count
+            with (
+                self.subTest(settings=settings),
+                mock.patch.dict(Config.values, settings),
+            ):
+                self.qualify()
+                self.assertEqual(self.post.call_count, calls)
+            self.assert_503(self.health())
+
+    def test_saving_document_settings_requalifies_and_reports_a_failure(self):
+        def form():
+            return self.router.ConfigForm(RELEVANCE_THRESHOLD=0.25)
+
+        self.replace(self.router, "validate_url", mock.Mock())
+        save = self.router.update_rag_config
+        self.provider_fault = OSError("connection refused")
+        self.assert_503(save(self.request, form(), self.user))
+        # The settings are stored, and hybrid search is not turned off.
+        self.assertEqual(Config.values["rag.relevance_threshold"], 0.25)
+        self.assertIs(Config.values["rag.enable_hybrid_search"], True)
+        self.assert_503(self.health())
+
+        self.provider_fault = None
+        self.assertIs(run(save(self.request, form(), self.user))["status"], True)
+        self.assertEqual(run(self.health()), {"status": "qualified"})
+
+    # Search
+
+    def search(self, names):
+        return run(
+            self.utils.query_collection(
+                self.request,
+                collection_names=names,
+                queries=["private query"],
+                embedding_function=self.request.app.state.EMBEDDING_FUNCTION,
+                k=3,
+                user=self.user,
+            )
+        )
+
+    def hybrid_search(self, names):
+        reranker = run(self.utils.get_app_reranking_function(self.request.app))
+        return run(
+            self.utils.query_collection_with_hybrid_search(
+                collection_names=names,
+                queries=["private query"],
+                embedding_function=self.request.app.state.EMBEDDING_FUNCTION,
+                k=3,
+                reranking_function=reranker,
+                k_reranker=3,
+                r=0.0,
+                hybrid_bm25_weight=0.5,
+            )
+        )
+
+    def test_search_returns_reranked_passages_only(self):
+        self.collections = {"kb": ["low", "high"]}
+        self.scores = {"low": 0.2, "high": 0.8}
+        self.assert_refused(self.search, ["kb"])
+        self.assert_refused(self.hybrid_search, ["kb"])
+        self.assert_refused(
+            run,
+            self.utils.query_doc_with_hybrid_search(
+                collection_name="kb",
+                collection_result=None,
+                query="private query",
+                embedding_function=self.request.app.state.EMBEDDING_FUNCTION,
+                k=3,
+                reranking_function=None,
+                k_reranker=3,
+                r=0.0,
+                hybrid_bm25_weight=0.5,
+            ),
+        )
+        self.request.app.state.EMBEDDING_FUNCTION.assert_not_awaited()
+        self.vector_store.get.assert_not_awaited()
+        self.vector_store.search.assert_not_awaited()
+        self.qualify()
+        for search in (self.search, self.hybrid_search):
+            result = search(["kb"])
+            self.assertEqual(result["documents"], [["high", "low"]])
+            self.assertEqual(result["distances"], [[0.8, 0.2]])
+        for mode in GLOBAL_MODES:
+            with self.subTest(mode=mode), mock.patch.dict(Config.values, mode):
+                self.assert_refused(self.search, ["kb"])
+
+    def test_native_hybrid_search_lets_the_gate_error_through(self):
+        self.collections = {"kb": ["text"]}
+        self.vector_store.supports_hybrid_search = True
+        self.vector_store.hybrid_search = mock.AsyncMock(
+            side_effect=self.read_collection
+        )
+        self.qualify()
+        self.assertEqual(self.search(["kb"])["documents"], [["text"]])
+        self.provider_fault = OSError("connection refused")
+        self.assert_refused(self.search, ["kb"])
+        self.vector_store.search.assert_not_awaited()
 
     def test_hybrid_search_error_fails_closed_without_unreranked_vector_fallback(self):
-        # Upstream query_collection falls back to a plain vector search when
-        # hybrid search raises, and that search never reaches the reranker.
-        # With reranking required, the error fails closed with the gate's
-        # stable 503 instead. It is not a reranker fault, so the gate stays
-        # qualified and the next request retries hybrid search.
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source_root = Path(temp_dir)
-            relative = "backend/open_webui/retrieval/utils.py"
-            utils_path = source_root / relative
-            utils_path.parent.mkdir(parents=True)
-            shutil.copyfile(self.upstream_source / relative, utils_path)
-            applied = subprocess.run(
-                ["git", "apply", f"--include={relative}", str(RAG_PATCH)],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            self.assertEqual(applied.returncode, 0, applied.stderr)
+        # An ordinary search fault refuses the request. It is not a reranker
+        # fault, so the gate stays open and the next request tries again.
+        self.collections = {"file-a": ["reranked text"], "file-b": ["other text"]}
+        self.qualify()
+        fault = TypeError("'NoneType' object is not a mapping")
+        with mock.patch.object(
+            self.utils, "query_doc_with_hybrid_search", side_effect=fault
+        ):
+            for names in (["file-a"], ["file-a", "file-b"]):
+                with self.subTest(names=names):
+                    self.assert_refused(self.search, names)
+        with mock.patch.object(
+            self.utils, "query_collection_with_hybrid_search", side_effect=fault
+        ):
+            self.assert_refused(self.search, ["file-a"])
+        self.unreranked_search.assert_not_called()
+        self.assertEqual(self.search(["file-a"])["documents"], [["reranked text"]])
 
-            parsed = ast.parse(utils_path.read_text(encoding="utf-8"))
-            function_nodes: list[ast.stmt] = [
-                node
-                for node in parsed.body
-                if isinstance(node, ast.AsyncFunctionDef)
-                and node.name
-                in {"query_collection", "query_collection_with_hybrid_search"}
-            ]
-            self.assertEqual(len(function_nodes), 2)
+    def test_a_search_that_fails_for_one_collection_refuses_the_request(self):
+        self.collections = {"file-a": ["text a"], "file-b": ["text b"]}
+        self.qualify()
+        search = self.utils.query_doc_with_hybrid_search
 
-            class FixtureConfig:
-                # The packaged retrieval settings that reach this path.
-                values: ClassVar[dict] = {
-                    "rag.enable_hybrid_search": True,
-                    "rag.bypass_embedding_and_retrieval": False,
-                    "rag.top_k_reranker": 3,
-                    "rag.relevance_threshold": 0.0,
-                    "rag.hybrid_bm25_weight": 0.5,
-                    "rag.enable_hybrid_search_enriched_texts": False,
-                }
+        async def fail_for_b(*, collection_name, **kwargs):
+            if collection_name == "file-b":
+                raise ValueError("fault")
+            return await search(collection_name=collection_name, **kwargs)
 
-                @classmethod
-                async def get_many(cls, *keys):
-                    return {key: cls.values.get(key) for key in keys}
-
-            vector_searches = []
-
-            def unreranked_vector_search(**kwargs):
-                vector_searches.append(kwargs["collection_name"])
-                return SimpleNamespace(
-                    model_dump=lambda: {
-                        "distances": [[0.42]],
-                        "documents": [["unreranked text"]],
-                        "metadatas": [[{}]],
-                    }
-                )
-
-            def merge_results(results, k):
-                return {
-                    key: [[value for result in results for value in result[key][0]][:k]]
-                    for key in ("distances", "documents", "metadatas")
-                }
-
-            hybrid_search = mock.AsyncMock()
-            namespace = {
-                "ASYNC_VECTOR_DB_CLIENT": SimpleNamespace(
-                    get=mock.AsyncMock(return_value=object())
-                ),
-                "Config": FixtureConfig,
-                "RAG_EMBEDDING_QUERY_PREFIX": "query: ",
-                "RAGUnavailableError": self.gate.RAGUnavailableError,
-                "asyncio": asyncio,
-                "log": mock.Mock(),
-                "merge_and_sort_query_results": merge_results,
-                "query_doc": unreranked_vector_search,
-                "query_doc_with_hybrid_search": hybrid_search,
-                # Qdrant has no backend-native hybrid search.
-                "query_doc_with_native_hybrid_search": mock.AsyncMock(
-                    return_value=None
-                ),
-                "require_safe_retrieval_mode": self.gate.require_safe_retrieval_mode,
-            }
-            exec(  # noqa: S102 - executes two extracted functions from the exact bound source
-                compile(
-                    ast.fix_missing_locations(
-                        ast.Module(body=function_nodes, type_ignores=[])
-                    ),
-                    str(utils_path),
-                    "exec",
-                ),
-                namespace,
-            )
-
-        query_collection = namespace["query_collection"]
-        request = SimpleNamespace(
-            app=SimpleNamespace(
-                state=SimpleNamespace(RERANKING_FUNCTION=lambda *_args, **_kwargs: [])
-            )
-        )
-        embedding_function = mock.AsyncMock(return_value=[[0.1, 0.2]])
-
-        def retrieve(collection_names):
-            return asyncio.run(
-                query_collection(
-                    request,
-                    collection_names=collection_names,
-                    queries=["private query"],
-                    embedding_function=embedding_function,
-                    k=3,
-                )
-            )
-
-        marker = object()
-        self.gate.configure_required_reranker(True)
-        self.gate.qualify_required_reranker([0.91, 0.08])
-
-        hybrid_search.return_value = {
-            "distances": [[0.97]],
-            "documents": [["reranked text"]],
-            "metadatas": [[{}]],
-        }
-        self.assertEqual(retrieve(["file-a"])["documents"], [["reranked text"]])
-
-        # An ordinary error in every collection's hybrid query, such as a BM25
-        # or embedding fault, makes hybrid search raise for the whole request.
-        hybrid_search.reset_mock(return_value=True)
-        hybrid_search.side_effect = TypeError("'NoneType' object is not a mapping")
-        with self.assertRaises(self.gate.RAGUnavailableError) as refused:
-            retrieve(["file-a", "file-b"])
-        self.assertEqual(str(refused.exception), self.gate.RAG_UNAVAILABLE_DETAIL)
-        self.assertEqual(hybrid_search.await_count, 2)
-        self.assertEqual(vector_searches, [])
-        embedding_function.assert_not_awaited()
-        self.gate.require_required_reranker(marker)
+        with mock.patch.object(
+            self.utils, "query_doc_with_hybrid_search", side_effect=fail_for_b
+        ):
+            self.assert_refused(self.search, ["file-a", "file-b"])
+            self.assertEqual(self.search(["file-a"])["documents"], [["text a"]])
 
     def test_failed_hybrid_prefetch_fails_closed_instead_of_empty_sources(self):
-        # Upstream's hybrid prefetch logs a failed get() and skips that
-        # collection as if it were empty, so a request whose every fetch
-        # fails returns empty sources and no error. A failed fetch now fails
-        # closed with the gate's 503 on the chat and /query/collection paths.
-        # A collection that get() reports missing is still skipped, and the
-        # gate stays qualified.
-        class FixtureConfig:
-            # The packaged retrieval settings that reach this path.
-            values: ClassVar[dict] = {
-                "rag.enable_hybrid_search": True,
-                "rag.bypass_embedding_and_retrieval": False,
-                "rag.top_k_reranker": 3,
-                "rag.relevance_threshold": 0.0,
-                "rag.hybrid_bm25_weight": 0.5,
-                "rag.enable_hybrid_search_enriched_texts": False,
-            }
-
-            @classmethod
-            async def get_many(cls, *keys):
-                return {key: cls.values.get(key) for key in keys}
-
+        # A collection that can't be read refuses the request. One that is
+        # missing is skipped. Neither closes the gate.
         injected = RuntimeError("Unexpected Response: 400 (Bad Request)")
-        stored = {"file-a": object(), "file-missing": None}
-
-        def fetch(collection_name):
-            if collection_name == "file-down":
-                raise injected
-            return stored[collection_name]
-
-        vector_searches = []
-
-        def unreranked_vector_search(**kwargs):
-            vector_searches.append(kwargs["collection_name"])
-            return SimpleNamespace(
-                model_dump=lambda: {
-                    "distances": [[0.42]],
-                    "documents": [["unreranked text"]],
-                    "metadatas": [[{}]],
-                }
-            )
-
-        def merge_results(results, k):
-            return {
-                key: [[value for result in results for value in result[key][0]][:k]]
-                for key in ("distances", "documents", "metadatas")
-            }
-
-        hybrid_search = mock.AsyncMock(
-            return_value={
-                "distances": [[0.97]],
-                "documents": [["reranked text"]],
-                "metadatas": [[{}]],
-            }
-        )
-        namespace = {
-            "ASYNC_VECTOR_DB_CLIENT": SimpleNamespace(
-                get=mock.AsyncMock(side_effect=fetch)
-            ),
-            "Config": FixtureConfig,
-            "RAG_EMBEDDING_QUERY_PREFIX": "query: ",
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "asyncio": asyncio,
-            "log": mock.Mock(),
-            "merge_and_sort_query_results": merge_results,
-            "query_doc": unreranked_vector_search,
-            "query_doc_with_hybrid_search": hybrid_search,
-            # Qdrant has no backend-native hybrid search.
-            "query_doc_with_native_hybrid_search": mock.AsyncMock(return_value=None),
-            "require_safe_retrieval_mode": self.gate.require_safe_retrieval_mode,
-        }
-        search_functions = {"query_collection", "query_collection_with_hybrid_search"}
-        self.assertEqual(
-            self.exec_patched_definitions(
-                "backend/open_webui/retrieval/utils.py", search_functions, namespace
-            ),
-            search_functions,
-        )
-
-        request = SimpleNamespace(
-            app=SimpleNamespace(
-                state=SimpleNamespace(RERANKING_FUNCTION=lambda *_args, **_kwargs: [])
-            )
-        )
-        embedding_function = mock.AsyncMock(return_value=[[0.1, 0.2]])
-
-        def retrieve_for_chat(collection_names):
-            return asyncio.run(
-                namespace["query_collection"](
-                    request,
-                    collection_names=collection_names,
-                    queries=["private query"],
-                    embedding_function=embedding_function,
-                    k=3,
-                )
-            )
-
-        def retrieve_for_query_collection(collection_names):
-            return asyncio.run(
-                namespace["query_collection_with_hybrid_search"](
-                    collection_names=collection_names,
-                    queries=["private query"],
-                    embedding_function=embedding_function,
-                    k=3,
-                    reranking_function=lambda *_args, **_kwargs: [],
-                    k_reranker=3,
-                    r=0.0,
-                    hybrid_bm25_weight=0.5,
-                )
-            )
-
-        marker = object()
-        self.gate.configure_required_reranker(True)
-        self.gate.qualify_required_reranker([0.91, 0.08])
-
-        self.assertEqual(
-            retrieve_for_chat(["file-a", "file-missing"])["documents"],
-            [["reranked text"]],
-        )
-        self.assertEqual(hybrid_search.await_count, 1)
-
-        hybrid_search.reset_mock()
-        for path, retrieve in (
-            ("chat", retrieve_for_chat),
-            ("/query/collection", retrieve_for_query_collection),
+        self.collections = {"file-a": ["reranked text"], "file-down": injected}
+        self.qualify()
+        for path, search in (
+            ("chat", self.search),
+            ("/query/collection", self.hybrid_search),
         ):
-            for collection_names in (["file-a", "file-down"], ["file-down"]):
-                with self.subTest(path=path, collection_names=collection_names):
-                    with self.assertRaises(self.gate.RAGUnavailableError) as refused:
-                        retrieve(collection_names)
-                    self.assertEqual(
-                        str(refused.exception), self.gate.RAG_UNAVAILABLE_DETAIL
-                    )
-                    self.assertIs(refused.exception.__cause__, injected)
-                    hybrid_search.assert_not_awaited()
-                    self.assertEqual(vector_searches, [])
-                    embedding_function.assert_not_awaited()
-                    self.gate.require_required_reranker(marker)
-
-    def exec_retrieval_with_failed_prefetch(self, injected: Exception) -> dict:
-        """Define the 0005-patched retrieval chain over a store whose get() fails."""
-
-        class FixtureConfig:
-            # The packaged retrieval settings that reach this path.
-            values: ClassVar[dict] = {
-                "rag.enable_hybrid_search": True,
-                "rag.full_context": False,
-                "rag.bypass_embedding_and_retrieval": False,
-                "rag.top_k": 3,
-                "rag.top_k_reranker": 3,
-                "rag.relevance_threshold": 0.0,
-                "rag.hybrid_bm25_weight": 0.5,
-                "rag.enable_hybrid_search_enriched_texts": False,
-            }
-
-            @classmethod
-            async def get(cls, key):
-                return cls.values.get(key)
-
-            @classmethod
-            async def get_many(cls, *keys):
-                return {key: cls.values.get(key) for key in keys}
-
-        namespace = {
-            "ASYNC_VECTOR_DB_CLIENT": SimpleNamespace(
-                get=mock.AsyncMock(side_effect=injected)
-            ),
-            "BYPASS_RETRIEVAL_ACCESS_CONTROL": False,
-            "Config": FixtureConfig,
-            "Files": SimpleNamespace(
-                get_file_by_id=mock.AsyncMock(
-                    return_value=SimpleNamespace(id="file-a", user_id="fixture-user")
+            self.vector_store.search.reset_mock()
+            for names in (["file-a", "file-down"], ["file-down"]):
+                with self.subTest(path=path, names=names):
+                    refused = self.assert_refused(search, names)
+                    self.assertIs(refused.__cause__, injected)
+                    self.vector_store.search.assert_not_awaited()
+                    self.unreranked_search.assert_not_called()
+            with self.subTest(path=path, names="missing"):
+                self.assertEqual(
+                    search(["file-a", "file-missing"])["documents"],
+                    [["reranked text"]],
                 )
-            ),
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "UserModel": object,
-            "asyncio": asyncio,
-            "filter_accessible_collections": mock.AsyncMock(
-                side_effect=lambda names, _user: names
-            ),
-            "log": mock.Mock(),
-            # Qdrant has no backend-native hybrid search.
-            "query_doc_with_native_hybrid_search": mock.AsyncMock(return_value=None),
-            "require_safe_retrieval_mode": self.gate.require_safe_retrieval_mode,
-        }
-        retrieval = {
-            "get_sources_from_items",
-            "query_collection",
-            "query_collection_with_hybrid_search",
-        }
-        self.assertEqual(
-            self.exec_patched_definitions(
-                "backend/open_webui/retrieval/utils.py", retrieval, namespace
-            ),
-            retrieval,
-        )
-        return namespace
 
     def test_failed_prefetch_escapes_get_sources_from_items(self):
-        # get_sources_from_items logs and drops any other retrieval error, so
-        # without its re-raise a failed prefetch would return empty sources.
         injected = RuntimeError("Unexpected Response: 400 (Bad Request)")
-        namespace = self.exec_retrieval_with_failed_prefetch(injected)
-        request = SimpleNamespace(
-            app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object()))
-        )
-        self.gate.configure_required_reranker(True)
-        self.gate.qualify_required_reranker([0.91, 0.08])
-
-        with self.assertRaises(self.gate.RAGUnavailableError) as refused:
-            asyncio.run(
-                namespace["get_sources_from_items"](
-                    request,
-                    [{"type": "file", "id": "file-a"}],
-                    ["private query"],
-                    mock.AsyncMock(),
-                    3,
-                    object(),
-                    3,
-                    0.0,
-                    0.5,
-                    True,
-                    user=SimpleNamespace(id="fixture-user", role="user"),
-                )
-            )
-        # The cause shows the refusal came from the prefetch, not a mode check.
-        self.assertIs(refused.exception.__cause__, injected)
+        self.add_file("file-a", words(5))
+        self.collections["file-file-a"] = injected
+        self.qualify()
+        refused = self.assert_refused(self.sources, [attached("file-a")])
+        # The cause shows that the refusal came from the prefetch.
+        self.assertIs(refused.__cause__, injected)
 
     def test_failed_prefetch_reaches_the_chat_503_through_the_files_handler(self):
-        # The failed prefetch passes the get_sources_from_items and files
-        # handler re-raises, then process_chat answers with the 503. Without
-        # either re-raise, the chat would go on to the model with no sources.
-        # test_file_context_off_attachment_chat_refuses_while_closed pins the
-        # re-raise in process_chat_payload, which this test stands in for.
+        # The refusal passes assembly, the files handler, and
+        # process_chat_payload's own statement; then chat completion answers
+        # with it. The model is never asked.
         injected = RuntimeError("Unexpected Response: 400 (Bad Request)")
-        retrieval = self.exec_retrieval_with_failed_prefetch(injected)
-        middleware = {
-            "Config": retrieval["Config"],
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "Request": object,
-            "UserModel": object,
-            "generate_queries": mock.AsyncMock(side_effect=RuntimeError("no model")),
-            "get_last_user_message": lambda messages: messages[-1]["content"],
-            "get_sources_from_items": retrieval["get_sources_from_items"],
-            "log": mock.Mock(),
-            "require_file_rag_ready": self.gate.require_file_rag_ready,
-        }
-        self.assertEqual(
-            self.exec_patched_definitions(
-                "backend/open_webui/utils/middleware.py",
-                {"chat_completion_files_handler"},
-                middleware,
-            ),
-            {"chat_completion_files_handler"},
-        )
-
-        async def process_chat_payload(request, form_data, user, metadata, _model):
-            form_data, _flags = await middleware["chat_completion_files_handler"](
-                request, form_data, {"__event_emitter__": mock.AsyncMock()}, user
-            )
-            return form_data, metadata, []
+        self.add_file("file-a", words(5))
+        self.collections["file-file-a"] = injected
+        self.qualify()
+        files = [attached("file-a")]
+        # Not attached by the user, so it needs a search.
+        metadata = self.metadata([], merged=files, chat_id=None)
 
         ask_model = mock.AsyncMock()
-        main = {
-            "HTTPException": FixtureHTTPException,
-            "JSONResponse": type("FixtureJSONResponse", (), {}),
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "asyncio": asyncio,
-            "build_chat_response_context": mock.AsyncMock(),
-            "chat_completion_handler": ask_model,
-            "drain_approved_tool_calls": mock.AsyncMock(return_value=False),
-            "log": mock.Mock(),
-            "process_chat_payload": process_chat_payload,
-            "process_chat_response": mock.AsyncMock(),
-            "status": SimpleNamespace(HTTP_400_BAD_REQUEST=HTTPStatus.BAD_REQUEST),
-        }
-        # process_chat is nested in the chat_completion route.
-        self.assertEqual(
-            self.exec_patched_definitions(
-                "backend/open_webui/main.py", {"process_chat"}, main
-            ),
-            {"process_chat"},
-        )
-
-        request = SimpleNamespace(
-            app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object()))
-        )
-        metadata = {"files": [{"type": "file", "id": "file-a"}]}
-        self.gate.configure_required_reranker(True)
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        with self.assertRaises(FixtureHTTPException) as refused:
-            asyncio.run(
-                main["process_chat"](
-                    request,
-                    {
-                        "metadata": metadata,
-                        "messages": [{"role": "user", "content": "private query"}],
-                        "model": "chat",
-                    },
-                    SimpleNamespace(id="fixture-user", role="user"),
-                    metadata,
-                    {},
-                )
-            )
-        self.assertEqual(refused.exception.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
-        self.assertEqual(refused.exception.detail, self.gate.RAG_UNAVAILABLE_DETAIL)
-        retrieval["ASYNC_VECTOR_DB_CLIENT"].get.assert_awaited_once()
+        self.assert_503(self.complete_chat(metadata, ask_model))
+        self.vector_store.get.assert_awaited_once()
         ask_model.assert_not_called()
 
     def test_failed_prefetch_makes_query_collection_answer_503(self):
-        # Without 0005's mapping, the endpoint's catch-all answers 400.
-        injected = RuntimeError("Unexpected Response: 400 (Bad Request)")
-        retrieval = self.exec_retrieval_with_failed_prefetch(injected)
-        routes = {}
-
-        def post(path):
-            return lambda handler: routes.setdefault(path, handler)
-
-        namespace = {
-            "Depends": lambda _dependency: None,
-            "ERROR_MESSAGES": SimpleNamespace(
-                DEFAULT=lambda error, _prefix: str(error)
-            ),
-            "HTTPException": FixtureHTTPException,
-            "QueryCollectionsForm": object,
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "Request": object,
-            "_validate_collection_access": mock.AsyncMock(),
-            "get_retrieval_config": mock.AsyncMock(
-                return_value=SimpleNamespace(
-                    BYPASS_EMBEDDING_AND_RETRIEVAL=False,
-                    ENABLE_RAG_HYBRID_SEARCH=True,
-                    ENABLE_RAG_HYBRID_SEARCH_ENRICHED_TEXTS=False,
-                    HYBRID_BM25_WEIGHT=0.5,
-                    RELEVANCE_THRESHOLD=0.0,
-                    TOP_K=3,
-                    TOP_K_RERANKER=3,
-                )
-            ),
-            "get_verified_user": object(),
-            "log": mock.Mock(),
-            "query_collection_with_hybrid_search": retrieval[
-                "query_collection_with_hybrid_search"
-            ],
-            "require_safe_retrieval_mode": self.gate.require_safe_retrieval_mode,
-            "router": SimpleNamespace(post=post),
-            "status": SimpleNamespace(HTTP_400_BAD_REQUEST=HTTPStatus.BAD_REQUEST),
-        }
-        self.exec_patched_definitions(
-            "backend/open_webui/routers/retrieval.py",
-            {"query_collection_handler"},
-            namespace,
+        self.collections = {"file-a": RuntimeError("400 (Bad Request)")}
+        self.qualify()
+        form = self.router.QueryCollectionsForm(
+            collection_names=["file-a"], query="private query"
         )
-        request = SimpleNamespace(
-            app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object()))
+        self.assert_503(
+            self.router.query_collection_handler(self.request, form, self.user)
         )
-        form = SimpleNamespace(
-            collection_names=["file-a"],
-            query="private query",
-            k=None,
-            k_reranker=None,
-            r=None,
-            hybrid=None,
-            hybrid_bm25_weight=None,
-            enable_enriched_texts=None,
+        self.vector_store.get.assert_awaited_once()
+
+    def test_query_routes_answer_reranked_passages_or_503(self):
+        self.collections = {"kb": ["text"]}
+        doc = (self.router.query_doc_handler, self.router.QueryDocForm)
+        collection = (
+            self.router.query_collection_handler,
+            self.router.QueryCollectionsForm,
         )
-        self.gate.configure_required_reranker(True)
-        self.gate.qualify_required_reranker([0.91, 0.08])
 
-        with self.assertRaises(FixtureHTTPException) as refused:
-            asyncio.run(routes["/query/collection"](request, form, object()))
-        self.assertEqual(refused.exception.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
-        self.assertEqual(refused.exception.detail, self.gate.RAG_UNAVAILABLE_DETAIL)
-        retrieval["ASYNC_VECTOR_DB_CLIENT"].get.assert_awaited_once()
-
-    def test_mixed_full_context_chat_refuses_while_closed_and_passes_when_qualified(
-        self,
-    ):
-        # A full-context file beside a searched one makes all_full_context
-        # false. A closed gate still refuses the whole attachment set before
-        # query generation; a qualified gate passes the explicit full item on.
-        class FixtureConfig:
-            @classmethod
-            async def get_many(cls, *keys):
-                packaged = {
-                    "rag.enable_hybrid_search": True,
-                    "rag.full_context": False,
-                    "rag.bypass_embedding_and_retrieval": False,
-                }
-                return {key: packaged.get(key) for key in keys}
-
-        generate_queries = mock.AsyncMock(side_effect=RuntimeError("no task model"))
-        source_lookup = mock.AsyncMock(return_value=[])
-        namespace = {
-            "Config": FixtureConfig,
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "Request": object,
-            "UserModel": object,
-            "generate_queries": generate_queries,
-            "get_last_user_message": lambda messages: messages[-1]["content"],
-            "get_sources_from_items": source_lookup,
-            "log": mock.Mock(),
-            "require_file_rag_ready": self.gate.require_file_rag_ready,
-        }
-        self.exec_patched_definitions(
-            "backend/open_webui/utils/middleware.py",
-            {"chat_completion_files_handler"},
-            namespace,
-        )
-        request = SimpleNamespace(
-            app=SimpleNamespace(
-                state=SimpleNamespace(RERANKING_FUNCTION=lambda *_args, **_kwargs: [])
+        def ask(route, **fields):
+            handler, form = route
+            name = (
+                {"collection_name": "kb"}
+                if route is doc
+                else {"collection_names": ["kb"]}
             )
-        )
-        mixed = [
-            {"type": "file", "id": "full-file", "context": "full"},
-            {"type": "file", "id": "searched-file"},
+            return handler(
+                self.request, form(query="private query", **name, **fields), self.user
+            )
+
+        for route in (doc, collection):
+            self.gate.close_required_reranker()
+            with self.subTest(route=route[0].__name__):
+                self.assert_503(ask(route))
+                self.qualify()
+                self.reranked.clear()
+                self.assertEqual(run(ask(route))["documents"], [["text"]])
+                self.assertEqual(self.reranked, ["text"])
+                self.assert_503(ask(route, hybrid=False))
+                for mode in GLOBAL_MODES:
+                    with mock.patch.dict(Config.values, mode):
+                        self.assert_503(ask(route))
+
+    def test_a_failed_whole_collection_read_is_an_error_and_a_missing_one_is_not(self):
+        self.collections = {"kb": ["text"], "down": OSError("fault")}
+        read = self.utils.get_all_items_from_collections
+        self.assertEqual(read(["kb", "missing"])["documents"], [["text"]])
+        self.assert_refused(read, ["kb", "down"])
+
+    def test_external_knowledge_is_always_reranked(self):
+        external = self.webui["retrieval.external"]
+        chunks = [
+            {"content": text, "metadata": {}, "distance": 0.0}
+            for text in ("low", "high")
         ]
+        self.scores = {"low": 0.2, "high": 0.8}
+        retrieve = mock.AsyncMock(side_effect=lambda *_args: [dict(c) for c in chunks])
+        self.replace(external, "_retrieve_qdrant", retrieve)
 
-        def chat():
-            return asyncio.run(
-                namespace["chat_completion_files_handler"](
-                    request,
-                    {
-                        "metadata": {"files": mixed},
-                        "messages": [{"role": "user", "content": "private query"}],
-                        "model": "chat",
-                    },
-                    {"__event_emitter__": mock.AsyncMock()},
-                    object(),
-                )
-            )
-
-        self.gate.configure_required_reranker(True)
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            chat()
-        generate_queries.assert_not_awaited()
-        source_lookup.assert_not_awaited()
-
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        chat()
-        source_lookup.assert_awaited_once()
-        lookup = source_lookup.await_args_list[0].kwargs
-        self.assertEqual(lookup["items"], mixed)
-        self.assertIs(lookup["full_context"], False)
-
-    def test_mixed_full_context_sources_refuse_while_closed_and_pass_when_qualified(
-        self,
-    ):
-        # get_sources_from_items serves the files handler and query_chat_files.
-        # A closed gate refuses before any item is read; a qualified gate
-        # returns the explicit full-context item whole and searches the rest.
-        whole_text = "whole explicitly requested document"
-        searched = {
-            "distances": [[0.97]],
-            "documents": [["reranked chunk"]],
-            "metadatas": [[{"file_id": "searched-file"}]],
-        }
-
-        class FixtureConfig:
-            @classmethod
-            async def get(cls, key):
-                return {"rag.bypass_embedding_and_retrieval": False}.get(key)
-
-        files = SimpleNamespace(
-            get_file_by_id=mock.AsyncMock(
-                return_value=SimpleNamespace(id="searched-file", user_id="fixture-user")
-            )
-        )
-        query_collection = mock.AsyncMock(return_value=searched)
-        namespace = {
-            "BYPASS_RETRIEVAL_ACCESS_CONTROL": False,
-            "Config": FixtureConfig,
-            "Files": files,
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "UserModel": object,
-            "asyncio": asyncio,
-            "filter_accessible_collections": mock.AsyncMock(
-                side_effect=lambda names, _user: names
-            ),
-            "log": mock.Mock(),
-            "query_collection": query_collection,
-            "require_safe_retrieval_mode": self.gate.require_safe_retrieval_mode,
-        }
-        self.exec_patched_definitions(
-            "backend/open_webui/retrieval/utils.py",
-            {"get_sources_from_items"},
-            namespace,
-        )
-        items = [
-            {
-                "type": "file",
-                "id": "full-file",
-                "name": "full.md",
-                "context": "full",
-                "file": {"data": {"content": whole_text}},
-            },
-            {"type": "file", "id": "searched-file"},
-        ]
-
-        def sources():
-            return asyncio.run(
-                namespace["get_sources_from_items"](
-                    None,
-                    [dict(item) for item in items],
+        def ask(rerank):
+            result = run(
+                external.retrieve_external_knowledge_for_connection(
+                    self.request,
+                    SimpleNamespace(id="kb", meta={"external": {}}),
+                    {"id": "c", "provider": "qdrant", "config": {"rerank": rerank}},
                     ["private query"],
-                    mock.AsyncMock(),
                     3,
-                    lambda *_args, **_kwargs: [],
-                    3,
-                    0.0,
-                    0.5,
-                    True,
-                    full_context=False,
-                    user=SimpleNamespace(id="fixture-user", role="user"),
+                    user=self.user,
                 )
             )
+            return result["documents"]
 
-        self.gate.configure_required_reranker(True)
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            sources()
-        files.get_file_by_id.assert_not_awaited()
-        query_collection.assert_not_awaited()
+        self.assert_refused(ask, True)
+        retrieve.assert_not_awaited()
+        self.qualify()
+        for rerank in (True, False):
+            with self.subTest(rerank=rerank):
+                self.assertEqual(ask(rerank), [["high", "low"]])
 
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        documents = [source["document"] for source in sources()]
-        self.assertEqual(documents, [[whole_text], ["reranked chunk"]])
-        self.assertEqual(
-            query_collection.await_args_list[0].kwargs["collection_names"],
-            {"file-searched-file"},
-        )
+    # Source assembly and the chat files handler
 
-    def test_builtin_knowledge_tools_refuse_while_closed_and_read_when_qualified(
-        self,
-    ):
-        # Native function calling stays on. While the gate is closed, every
-        # builtin tool that returns file, knowledge, or attached-note content
-        # answers with the gate's tool error before reading anything. A
-        # qualified gate allows these explicit whole-document reads.
-        knowledge_text = "The brass key opens the seed cabinet."
-        note_text = "Attached note: the seed cabinet is in the shed."
-        stored_file = SimpleNamespace(
-            id="file-1",
-            filename="handbook.md",
-            user_id="fixture-user",
-            data={"content": knowledge_text},
-            created_at=1,
-            updated_at=1,
-        )
-        stored_note = SimpleNamespace(
-            id="note-1",
-            title="Shed",
-            user_id="fixture-user",
-            data={"content": {"md": note_text}},
-        )
-        json_codec = __import__("json")
-        files = SimpleNamespace(get_file_by_id=mock.AsyncMock(return_value=stored_file))
-        notes = SimpleNamespace(get_note_by_id=mock.AsyncMock(return_value=stored_note))
-        knowledges = SimpleNamespace(
-            get_knowledges_by_file_id=mock.AsyncMock(return_value=[])
-        )
-        chat_files = mock.AsyncMock(
-            return_value=[({"type": "file", "id": "file-1"}, stored_file)]
-        )
-        config = SimpleNamespace(get_many=mock.AsyncMock(return_value={}))
-
-        def sources_from_items(*, reranking_function, **_kwargs):
-            # 0005's get_sources_from_items refuses while the gate is closed.
-            self.gate.require_required_reranker(reranking_function)
-            return [{"document": [knowledge_text], "metadata": [{}], "source": {}}]
-
-        sources = mock.AsyncMock(side_effect=sources_from_items)
-        attributes = {
-            "open_webui": {},
-            "open_webui.models": {},
-            "open_webui.models.access_grants": {"AccessGrants": object()},
-            "open_webui.models.files": {"Files": files},
-            "open_webui.models.knowledge": {"Knowledges": knowledges},
-            "open_webui.models.notes": {"Notes": notes},
-            "open_webui.retrieval": {},
-            "open_webui.retrieval.external": {
-                "retrieve_external_knowledge": mock.AsyncMock()
-            },
-            "open_webui.retrieval.utils": {
-                "get_sources_from_items": sources,
-                "query_collection": mock.AsyncMock(),
-            },
-        }
-        modules = {}
-        for name, values in attributes.items():
-            modules[name] = types.ModuleType(name)
-            vars(modules[name]).update(values)
-
-        def grep(files_to_search, _pattern, _case_insensitive, _count_only):
-            return json_codec.dumps(
-                [
-                    {"file_id": file.id, "line": file.data["content"]}
-                    for file in files_to_search
-                ]
+    def sources(self, items, attachments=(), budget=0, full_context=False):
+        sources = run(
+            self.utils.get_sources_from_items(
+                self.request,
+                [dict(item) for item in items],
+                ["private query"],
+                self.request.app.state.EMBEDDING_FUNCTION,
+                3,
+                run(self.utils.get_app_reranking_function(self.request.app)),
+                3,
+                0.0,
+                0.5,
+                True,
+                full_context=full_context,
+                user=self.user,
+                attachments=attachments,
+                attached_file_budget=budget,
             )
+        )
+        return [text for source in sources for text in source["document"]]
 
-        namespace = {
-            "Config": config,
-            "Groups": SimpleNamespace(
-                get_groups_by_member_id=mock.AsyncMock(return_value=[])
+    def test_state_table(self):
+        # Every cell of the design's table, at both values of the constant
+        # that decides whether files that all fit work while the gate is closed.
+        small, large = words(5, "small"), words(30_000, "large")
+        small_chunk = self.add_file("small", small)
+        large_chunk = self.add_file("large", large)
+        self.collections["kb"] = ["knowledge chunk"]
+        self.folder_files["folder"] = [attached("small")]
+        fits = [attached("small")]
+        does_not_fit = [attached("large")]
+        folder = [{"type": "folder", "id": "folder"}]
+        knowledge = [{"type": "collection", "id": "kb"}]
+        cases = {
+            "fits": (dict(files=fits), [small]),
+            "does not fit": (dict(files=does_not_fit), [large_chunk]),
+            "mixed": (dict(files=fits + does_not_fit), [small, large_chunk]),
+            "folder": (dict(files=[], merged=folder), [small_chunk]),
+            "knowledge base": (
+                dict(files=[], merged=knowledge),
+                ["knowledge chunk"],
             ),
-            "JSONCodec": json_codec,
-            "Optional": __import__("typing").Optional,
-            "RAG_UNAVAILABLE_DETAIL": self.gate.RAG_UNAVAILABLE_DETAIL,
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "Request": object,
-            "UserModel": lambda **fields: SimpleNamespace(**fields),
-            "VIEW_FILE_DEFAULT_MAX_CHARS": 10_000,
-            "VIEW_FILE_MAX_CHARS": 100_000,
-            "_get_accessible_chat_files": chat_files,
-            "_grep_file_models": grep,
-            "_has_read_access_to_file": mock.AsyncMock(return_value=True),
-            "asyncio": asyncio,
-            "filter_source_metadata": lambda _metadata: {},
-            "log": mock.Mock(),
-            "require_required_reranker": self.gate.require_required_reranker,
+            "model knowledge file": (dict(files=[], merged=fits), [small_chunk]),
         }
-        tools = {
-            "query_chat_files": {
-                "query": "seed cabinet",
-                "__files__": [{"type": "file", "id": "file-1"}],
-            },
-            "grep_chat_files": {
-                "pattern": "brass",
-                "__files__": [{"type": "file", "id": "file-1"}],
-            },
-            "grep_knowledge_files": {"pattern": "brass", "file_id": "file-1"},
-            "view_file": {"file_id": "file-1"},
-            "view_knowledge_file": {"file_id": "file-1"},
-            "query_knowledge_files": {
-                "query": "seed cabinet",
-                "__model_knowledge__": [{"type": "note", "id": "note-1"}],
-            },
+        for allow in (True, False):
+            with mock.patch.object(self.utils, "ALLOW_WHOLE_FILES_WHILE_CLOSED", allow):
+                for name, (arguments, expected) in cases.items():
+                    with self.subTest(allow=allow, case=name, state="closed"):
+                        self.gate.close_required_reranker()
+                        if allow and name == "fits":
+                            self.assertEqual(self.chat(**arguments), expected)
+                        else:
+                            self.assert_refused(self.chat, **arguments)
+                    self.qualify()
+                    with self.subTest(allow=allow, case=name, state="qualified"):
+                        self.assertEqual(self.chat(**arguments), expected)
+                    for mode in GLOBAL_MODES:
+                        with (
+                            self.subTest(allow=allow, case=name, mode=mode),
+                            mock.patch.dict(Config.values, mode),
+                        ):
+                            self.assert_refused(self.chat, **arguments)
+        self.assertIs(self.gate.ALLOW_WHOLE_FILES_WHILE_CLOSED, True)
+
+    def test_chat_handler_refuses_required_rag_before_query_or_source_work(self):
+        self.add_file("large", words(30_000))
+        for mode in ({}, *GLOBAL_MODES):
+            if mode:
+                self.qualify()
+            with self.subTest(mode=mode), mock.patch.dict(Config.values, mode):
+                self.assert_refused(self.chat, [attached("large")])
+        self.generate_queries.assert_not_awaited()
+        self.vector_store.get.assert_not_awaited()
+
+    def test_an_ordinary_chat_and_personal_attachments_work_in_every_state(self):
+        note = {"type": "note", "id": "note-1"}
+        for mode in ({}, *GLOBAL_MODES):
+            with self.subTest(mode=mode), mock.patch.dict(Config.values, mode):
+                self.assertEqual(self.chat([]), [])
+                self.assertEqual(self.chat([note]), [self.note_text])
+        # The same note as knowledge is a document, and needs the gate.
+        self.assert_refused(self.chat, [], merged=[note])
+        self.qualify()
+        self.assertEqual(self.chat([], merged=[note]), [self.note_text])
+
+    def test_only_a_file_the_user_attached_goes_whole(self):
+        content = words(5)
+        chunk = self.add_file("file-a", content)
+        self.folder_files["folder"] = [attached("file-a")]
+        self.qualify()
+        item = attached("file-a")
+        folder = {"type": "folder", "id": "folder"}
+        self.assertEqual(self.chat([], merged=[item]), [chunk])
+        self.assertEqual(self.chat([], merged=[folder]), [chunk])
+        self.assertEqual(self.chat([item]), [content])
+        # Also present in the folder, the attached file is still sent once.
+        self.assertEqual(self.chat([item], merged=[folder, item]), [content])
+        # Another user's file that this user can't read is not sent.
+        self.add_file("other", content, owner="other-user")
+        self.assertEqual(self.chat([attached("other")]), [])
+
+    def test_a_saved_chat_takes_its_files_from_the_server_record(self):
+        content = words(5)
+        chunk = self.add_file("recorded", content)
+        other_chunk = self.add_file("unrecorded", content)
+        self.record.insert(SAVED_CHAT, "recorded")
+        self.record.insert("another-chat", "unrecorded")
+        files = [attached("unrecorded"), attached("recorded")]
+        self.qualify()
+        self.assertEqual(self.chat(files, chat_id=SAVED_CHAT), [other_chunk, content])
+        # A temporary chat has no record, so its request says what is attached.
+        self.assertEqual(self.chat(files), [content, content])
+        self.assertNotIn(chunk, self.reranked)
+
+        self.gate.close_required_reranker()
+        self.assert_refused(self.chat, files, chat_id=SAVED_CHAT)
+        self.assertEqual(self.chat(files[1:], chat_id=SAVED_CHAT), [content])
+
+    def test_a_copied_chat_takes_its_files_from_its_stored_user_messages(self):
+        # A cloned, forked, or imported chat has messages and no file rows.
+        content = words(5)
+        chunks = {
+            name: self.add_file(name, content)
+            for name in ("kept", "picked", "answered", "elsewhere", "nowhere")
         }
-        defined = self.exec_patched_definitions(
-            "backend/open_webui/tools/builtin.py",
-            set(tools) | BUILTIN_GATE_HELPERS,
-            namespace,
+        self.add_file("unreadable", content, owner="other-user")
+        self.record.insert_message(SAVED_CHAT, "user", None)
+        self.record.insert_message(
+            SAVED_CHAT, "user", [attached("kept"), attached("unreadable")]
         )
-        self.assertLessEqual(set(tools), defined)
-        request = SimpleNamespace(
-            app=SimpleNamespace(
-                state=SimpleNamespace(
-                    RERANKING_FUNCTION=object(), EMBEDDING_FUNCTION=object()
-                )
-            )
+        picked = attached("picked", **{self.gate.PICKED_UP: True})
+        self.record.insert_message(SAVED_CHAT, "user", [picked])
+        self.record.insert_message(SAVED_CHAT, "assistant", [attached("answered")])
+        self.record.insert_message("another-chat", "user", [attached("elsewhere")])
+
+        def ask(name, **fields):
+            return self.chat([attached(name, **fields)], chat_id=SAVED_CHAT)
+
+        for state in ("closed", "qualified"):
+            if state == "qualified":
+                self.qualify()
+            # Each later prompt sends the file again.
+            for prompt in (1, 2):
+                with self.subTest(state=state, prompt=prompt):
+                    self.assertEqual(ask("kept"), [content])
+            for name in ("picked", "answered", "elsewhere", "nowhere"):
+                with self.subTest(state=state, name=name):
+                    if state == "closed":
+                        self.assert_refused(ask, name)
+                    else:
+                        self.assertEqual(ask(name), [chunks[name]])
+        self.assertEqual(ask("unreadable"), [])
+        self.gate.close_required_reranker()
+        self.assert_refused(ask, "unreadable")
+
+    def test_an_attached_page_counts_as_text_and_never_as_a_stored_file(self):
+        def page(text, **fields):
+            return {
+                "type": "text",
+                "name": "page",
+                "url": "https://example.invalid/",
+                "collection_name": "page",
+                "file": {"data": {"content": text}, "meta": {}},
+                **fields,
+            }
+
+        self.collections["page"] = ["page chunk"]
+        small, large = words(5), words(30_000)
+        self.assertEqual(self.chat([page(small)]), [small])
+        self.assert_refused(self.chat, [page(large)])
+        self.assertEqual(self.chat([page(large, context="full")]), [large])
+        self.qualify()
+        self.assertEqual(self.chat([page(large)]), ["page chunk"])
+        self.assertEqual(self.chat([], merged=[page(small)]), ["page chunk"])
+
+    def test_attached_text_with_no_collection_is_never_searched(self):
+        small, large = words(5), words(30_000)
+
+        def text(content):
+            return {"type": "text", "name": "note", "content": content}
+
+        self.assertEqual(self.chat([text(small)]), [small])
+        self.assert_refused(self.chat, [text(large)])
+        self.qualify()
+        self.assertEqual(self.chat([text(large)]), [large])
+        self.assertEqual(self.reranked, [])
+
+    def test_attached_text_goes_whole_only_when_the_item_carries_it(self):
+        self.add_file("small", words(5))
+        self.collections["page"] = ["page chunk"]
+        page = {"type": "text", "name": "page", "collection_name": "page"}
+        items = (
+            {**page, "context": "full"},
+            page,
+            {"type": "text", "name": "note", "content": ""},
+            {"type": "text", "name": "note", "content": "", "context": "full"},
         )
-        user = {"id": "fixture-user", "role": "user"}
-        refusal = {
-            "error": self.gate.RAG_UNAVAILABLE_DETAIL,
-            "status": HTTPStatus.SERVICE_UNAVAILABLE,
-        }
-        readers = (
-            files.get_file_by_id,
-            notes.get_note_by_id,
-            knowledges.get_knowledges_by_file_id,
-            chat_files,
-            config.get_many,
-            sources,
-        )
+        for item in items:
+            for files in ([item], [attached("small"), item]):
+                with self.subTest(files=files):
+                    self.assert_refused(self.chat, files)
+        self.qualify()
+        self.assertEqual(self.chat([items[1]]), ["page chunk"])
 
-        def call(name):
-            with mock.patch.dict(sys.modules, modules):
-                return asyncio.run(
-                    namespace[name](__request__=request, __user__=user, **tools[name])
-                )
-
-        self.gate.configure_required_reranker(True)
-        for name in tools:
-            with self.subTest(gate="closed", tool=name):
-                result = call(name)
-                self.assertEqual(json_codec.loads(result), refusal)
-                self.assertNotIn("seed cabinet", result)
-        for reader in readers:
-            reader.assert_not_awaited()
-
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        for name in tools:
-            with self.subTest(gate="qualified", tool=name):
-                expected = (
-                    note_text if name == "query_knowledge_files" else knowledge_text
-                )
-                self.assertIn(expected, call(name))
-
-    def test_all_full_context_chat_passes_when_qualified_but_not_in_global_modes(
-        self,
-    ):
-        # Every attachment set to full context is an explicit whole-document
-        # request: refused while closed, allowed once qualified. The global
-        # full-context and bypass modes stay refused even when qualified.
-        class FixtureConfig:
-            values: ClassVar[dict] = {}
-
-            @classmethod
-            async def get_many(cls, *keys):
-                return {key: cls.values.get(key) for key in keys}
-
-        generate_queries = mock.AsyncMock()
-        source_lookup = mock.AsyncMock(return_value=[])
-        namespace = {
-            "Config": FixtureConfig,
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "Request": object,
-            "UserModel": object,
-            "generate_queries": generate_queries,
-            "get_last_user_message": lambda messages: messages[-1]["content"],
-            "get_sources_from_items": source_lookup,
-            "log": mock.Mock(),
-            "require_file_rag_ready": self.gate.require_file_rag_ready,
-        }
-        self.exec_patched_definitions(
-            "backend/open_webui/utils/middleware.py",
-            {"chat_completion_files_handler"},
-            namespace,
-        )
-        request = SimpleNamespace(
-            app=SimpleNamespace(
-                state=SimpleNamespace(RERANKING_FUNCTION=lambda *_args, **_kwargs: [])
-            )
-        )
-        full = [
-            {"type": "file", "id": "first-file", "context": "full"},
-            {"type": "file", "id": "second-file", "context": "full"},
-        ]
-        packaged = {
-            "rag.enable_hybrid_search": True,
-            "rag.full_context": False,
-            "rag.bypass_embedding_and_retrieval": False,
-        }
-
-        def chat(**config):
-            FixtureConfig.values = {**packaged, **config}
-            return asyncio.run(
-                namespace["chat_completion_files_handler"](
-                    request,
-                    {
-                        "metadata": {"files": full},
-                        "messages": [{"role": "user", "content": "private query"}],
-                        "model": "chat",
-                    },
-                    {"__event_emitter__": mock.AsyncMock()},
-                    object(),
-                )
-            )
-
-        self.gate.configure_required_reranker(True)
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            chat()
-        source_lookup.assert_not_awaited()
-
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        chat()
-        lookup = source_lookup.await_args_list[0].kwargs
-        self.assertEqual(lookup["items"], full)
-        self.assertIs(lookup["full_context"], True)
-        generate_queries.assert_not_awaited()
-
-        for mode in (
-            {"rag.full_context": True},
-            {"rag.bypass_embedding_and_retrieval": True},
-        ):
-            with (
-                self.subTest(mode=mode),
-                self.assertRaises(self.gate.RAGUnavailableError),
+    def test_an_attached_file_with_no_text_adds_nothing(self):
+        small = words(5)
+        self.add_file("small", small)
+        self.add_file("clip", "")
+        clip = attached("clip")
+        read = self.vector_store.get
+        for state in ("closed", "qualified"):
+            if state == "qualified":
+                self.qualify()
+            for data in (
+                {"content": "", "status": "completed"},
+                {"status": "completed"},
+                {"content": ""},
+                None,
             ):
-                chat(**mode)
-        source_lookup.assert_awaited_once()
+                self.files["clip"].data = data
+                with self.subTest(state=state, data=data):
+                    self.assertEqual(self.chat([clip]), [])
+                    self.assertEqual(self.chat([clip, attached("small")]), [small])
+                    self.assertEqual(self.answer(self.metadata([clip])), [])
+        read.assert_not_awaited()
+        for mode in GLOBAL_MODES:
+            with self.subTest(mode=mode), mock.patch.dict(Config.values, mode):
+                self.assert_refused(self.chat, [clip])
 
-    def test_all_full_context_sources_return_whole_documents_only_when_qualified(
-        self,
-    ):
-        # get_sources_from_items refuses only the global modes, which it reads
-        # from Config, not its full_context argument.
-        class FixtureConfig:
-            values: ClassVar[dict] = {}
-
-            @classmethod
-            async def get(cls, key):
-                return cls.values.get(key)
-
-        namespace = {
-            "Config": FixtureConfig,
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "UserModel": object,
-            "log": mock.Mock(),
-            "require_safe_retrieval_mode": self.gate.require_safe_retrieval_mode,
-        }
-        self.exec_patched_definitions(
-            "backend/open_webui/retrieval/utils.py",
-            {"get_sources_from_items"},
-            namespace,
-        )
-        whole = ["first whole document", "second whole document"]
-        items = [
-            {
-                "type": "file",
-                "id": f"file-{index}",
-                "name": f"file-{index}.md",
-                "context": "full",
-                "file": {"data": {"content": text}},
-            }
-            for index, text in enumerate(whole)
+    def test_a_file_whose_text_could_not_be_read_needs_the_qualified_gate(self):
+        self.add_file("small", words(5))
+        self.add_file("clip", "")
+        self.add_file("unreadable", "", owner="other-user")
+        clip = self.files["clip"]
+        cases = [
+            ("clip", {"content": "", "status": status}, {})
+            for status in ("failed", "pending", "processing")
         ]
+        cases += [
+            ("clip", {"status": "completed"}, {"collection_name": "file-clip"}),
+            ("unreadable", None, {}),
+            ("missing", None, {}),
+        ]
+        for file_id, clip.data, clip.meta in cases:
+            for fields in ({}, {"context": "full"}):
+                item = attached(file_id, **fields)
+                for files in ([item], [attached("small"), item]):
+                    with self.subTest(files=files, data=clip.data, meta=clip.meta):
+                        self.assert_refused(self.chat, files)
 
-        def sources(**config):
-            FixtureConfig.values = {
-                "rag.full_context": False,
-                "rag.bypass_embedding_and_retrieval": False,
-                **config,
-            }
-            return asyncio.run(
-                namespace["get_sources_from_items"](
-                    None,
-                    [dict(item) for item in items],
-                    ["private query"],
-                    mock.AsyncMock(),
-                    3,
-                    lambda *_args, **_kwargs: [],
-                    3,
-                    0.0,
-                    0.5,
-                    True,
-                    full_context=True,
-                    user=SimpleNamespace(id="fixture-user", role="user"),
-                )
-            )
-
-        self.gate.configure_required_reranker(True)
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            sources()
-
-        self.gate.qualify_required_reranker([0.91, 0.08])
+    def test_the_total_decides_in_the_order_of_attachment(self):
+        # Three files that each fit, and together don't.
+        contents = {name: words(10_000, name) for name in ("a", "b", "c")}
+        chunks = {name: self.add_file(name, text) for name, text in contents.items()}
+        files = [attached(name) for name in contents]
+        self.assert_refused(self.chat, files)
+        for item in files:
+            self.assertEqual(self.chat([item]), [contents[item["id"]]])
+        self.qualify()
+        self.assertEqual(self.chat(files), [contents["a"], contents["b"], chunks["c"]])
         self.assertEqual(
-            [source["document"] for source in sources()], [[text] for text in whole]
+            self.chat(files[::-1]), [contents["c"], contents["b"], chunks["a"]]
         )
-        for mode in (
-            {"rag.full_context": True},
-            {"rag.bypass_embedding_and_retrieval": True},
+
+    def test_a_file_set_to_the_whole_document_goes_whole_and_counts(self):
+        large, small = words(26_000, "large"), words(1_000, "small")
+        self.add_file("large", large)
+        small_chunk = self.add_file("small", small)
+        full = attached("large", context="full")
+        # In either state, whatever its size.
+        self.assertEqual(self.chat([full]), [large])
+        self.assert_refused(self.chat, [full, attached("small")])
+        self.qualify()
+        self.assertEqual(self.chat([full, attached("small")]), [large, small_chunk])
+
+        Config.values["chat.context_compaction.token_threshold"] = 900
+        self.assertEqual(self.chat([full]), [large])
+
+    def test_the_budget_follows_the_number_declared_for_the_model(self):
+        budget = self.gate.whole_file_budget
+        self.assertEqual(budget(None, 80_000), 26_666)
+        self.assertEqual(budget(240_000, 80_000), 80_000)
+        self.assertEqual(budget("6000", 80_000), 2_000)
+        for unset in (None, "", 0, -5, "many", True, math.inf):
+            with self.subTest(unset=unset):
+                self.assertEqual(budget(unset, 30_000), 10_000)
+                self.assertEqual(budget(unset, unset), 26_666)
+
+        self.add_file("file-a", words(50_000))
+        self.add_file("file-b", words(3_000))
+        # A lower compaction cap clips upstream's number, not the gate's.
+        Config.values["chat.context_compaction.token_cap"] = 1_000
+        for model, default, file_id, whole in (
+            (240_000, None, "file-a", True),
+            (None, 240_000, "file-a", True),
+            (6_000, 240_000, "file-b", False),
+            (240_000, 6_000, "file-a", True),
+            (None, None, "file-a", False),
+            (None, None, "file-b", True),
+            (6_000, None, "file-b", False),
         ):
-            with (
-                self.subTest(mode=mode),
-                self.assertRaises(self.gate.RAGUnavailableError),
-            ):
-                sources(**mode)
-
-    def test_file_context_off_attachment_chat_refuses_while_closed(self):
-        # A model whose file_context capability is off skips the files
-        # handler, and its chat attachments reach the model only through
-        # tools. process_chat_payload still refuses such a chat while the gate
-        # is closed, and, as the files handler does, while a global
-        # full-context, non-hybrid, or bypass mode is set even when the gate
-        # is qualified. Otherwise a qualified gate passes; a chat without
-        # attachments or with only filesystem items always passes; file
-        # context on still goes through the files handler.
-        relative = "backend/open_webui/utils/middleware.py"
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source_root = Path(temp_dir)
-            path = source_root / relative
-            path.parent.mkdir(parents=True)
-            shutil.copyfile(self.upstream_source / relative, path)
-            applied = subprocess.run(
-                ["git", "apply", f"--include={relative}", str(RAG_PATCH)],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=False,
+            self.models = {"chat": {"compact_token_threshold": model}}
+            Config.values["models.default_params"] = (
+                {"compact_token_threshold": default} if default else None
             )
-            self.assertEqual(applied.returncode, 0, applied.stderr)
-            parsed = ast.parse(path.read_text(encoding="utf-8"))
+            # The number a request brings along changes nothing.
+            for requested in (None, 1, 900_000):
+                params = {"compact_token_threshold": requested} if requested else {}
+                with self.subTest(
+                    model=model, default=default, file=file_id, requested=requested
+                ):
+                    if whole:
+                        self.assertEqual(
+                            self.chat([attached(file_id)], params=params),
+                            [self.files[file_id].data["content"]],
+                        )
+                    else:
+                        self.assert_refused(
+                            self.chat, [attached(file_id)], params=params
+                        )
 
+        # A model with no stored settings has only the defaults.
+        self.models = {}
+        Config.values["models.default_params"] = {"compact_token_threshold": 6_000}
+        self.assert_refused(self.chat, [attached("file-b")])
+        for metadata in (None, {}, {"params": {"compact_token_threshold": 1}}):
+            budget = run(self.utils.get_attached_file_budget(self.request, metadata))
+            self.assertEqual(budget, 26_666)
+
+    def test_counting_falls_back_to_bytes_without_a_tokenizer(self):
+        self.get_encoding.side_effect = OSError("no network")
+        Config.values["chat.context_compaction.token_threshold"] = 30
+        self.add_file("ten", "é" * 5)
+        self.add_file("eleven", "x" * 11)
+        with self.assertLogs(self.utils.log.name, "WARNING") as logged:
+            self.assertEqual(self.chat([attached("ten")]), ["é" * 5])
+            self.assert_refused(self.chat, [attached("eleven")])
+        self.assertEqual(len(logged.output), 1)
+        self.get_encoding.assert_called_once()
+
+    def test_text_far_over_the_budget_is_not_encoded(self):
+        encode = mock.Mock(return_value=[1])
+        limit = 10
+        size = limit * self.gate.MAX_TOKEN_BYTES
+        self.assertEqual(self.gate.count_tokens("x" * size, limit, encode), 1)
+        encode.reset_mock()
+        self.assertGreater(
+            self.gate.count_tokens("x" * (size + 1), limit, encode), limit
+        )
+        encode.assert_not_called()
+
+    def test_later_prompts_get_the_same_files_once_each(self):
+        small, large = words(5, "small"), words(30_000, "large")
+        self.add_file("small", small)
+        large_chunk = self.add_file("large", large)
+        self.record.insert(SAVED_CHAT, "small", "large")
+        files = [attached("small"), attached("large")]
+        self.qualify()
+        first = self.chat(files, chat_id=SAVED_CHAT)
+        # The browser sends the chat's files again with each prompt.
+        second = self.chat([dict(item) for item in files], chat_id=SAVED_CHAT)
+        self.assertEqual(first, [small, large_chunk])
+        self.assertEqual(second, first)
+
+    def test_a_whole_file_is_once_in_the_request_of_a_later_prompt(self):
+        # Upstream rebuilds a saved chat's history from its stored messages, so
+        # the text sent with the first prompt must not come back from there.
+        text = "The brass key opens the seed cabinet."
+        self.add_file("small", text)
+        self.record.insert(SAVED_CHAT, "small")
+        files = [attached("small")]
+        first_sources = {
+            "document": [text],
+            "metadata": [{"file_id": "small", "source": "small.md"}],
+            "source": files[0],
+        }
+        stored = {
+            "1": {"id": "1", "role": "user", "content": "first", "files": files},
+            "2": {
+                "id": "2",
+                "parentId": "1",
+                "role": "assistant",
+                "content": "answer",
+                "sources": [first_sources],
+            },
+            "3": {"id": "3", "parentId": "2", "role": "user", "content": "second"},
+        }
+        self.replace(
+            self.middleware,
+            "Chats",
+            SimpleNamespace(
+                get_messages_map_by_chat_id=mock.AsyncMock(return_value=stored)
+            ),
+        )
+        self.replace(
+            self.middleware,
+            "rag_template",
+            mock.AsyncMock(side_effect=lambda _t, context, _q: context),
+        )
+        self.replace(self.middleware, "RETRIEVAL_SYSTEM_CONTEXT", False)
+
+        history = run(self.middleware.load_messages_from_db(SAVED_CHAT, "3"))
+        self.assertEqual([m["content"] for m in history], ["first", "answer", "second"])
+        self.assertNotIn(text, json.dumps(history))
+        metadata = self.metadata(files, chat_id=SAVED_CHAT)
+        for state in ("closed", "qualified"):
+            if state == "qualified":
+                self.qualify()
+            body = {
+                "metadata": metadata,
+                "messages": [dict(message) for message in history],
+                "model": "chat",
+            }
+            body, flags = run(
+                self.middleware.chat_completion_files_handler(
+                    self.request,
+                    body,
+                    {"__event_emitter__": mock.AsyncMock()},
+                    self.user,
+                )
+            )
+            messages = run(
+                self.middleware.apply_source_context_to_messages(
+                    self.request, body["messages"], flags["sources"], {}, "second"
+                )
+            )
+            with self.subTest(state=state):
+                self.assertEqual(json.dumps(messages).count(text), 1)
+                self.assertIn(text, messages[-1]["content"])
+
+    def test_compaction_leaves_the_files_of_a_later_prompt_whole(self):
+        compaction = self.webui["utils.context_compaction"]
+        Config.values |= {
+            "chat.context_compaction.enable": True,
+            "chat.context_compaction.token_threshold": 300,
+            "chat.context_compaction.token_cap": 300,
+            "chat.context_compaction.retention_percentage": 40,
+        }
+        self.replace(
+            compaction, "_generate_summary", mock.AsyncMock(return_value="summary")
+        )
+        self.replace(
+            compaction, "_estimate_request_tokens", mock.Mock(return_value=1_000)
+        )
+        self.replace(compaction, "_find_compaction_boundary", mock.Mock(return_value=2))
+        self.replace(
+            compaction,
+            "Chats",
+            SimpleNamespace(
+                upsert_message_to_chat_by_id_and_message_id=mock.AsyncMock()
+            ),
+        )
+        small = words(5, "small")
+        self.add_file("small", small)
+        self.record.insert(SAVED_CHAT, "small")
+        metadata = self.metadata([attached("small")], chat_id=SAVED_CHAT)
+        history = [
+            {"id": "1", "role": "user", "content": "first"},
+            {"id": "2", "role": "assistant", "content": "answer"},
+            {"id": "3", "role": "user", "content": "second"},
+        ]
+        split = run(compaction.split_messages(history, metadata))
+        self.assertEqual(split.compacted, history[:2])
+        messages, summary, _ = run(
+            compaction.compact_messages(
+                self.request, None, self.user, split, metadata, "chat", {}
+            )
+        )
+        self.assertEqual((messages, summary), (history[2:], "summary"))
+        body = {"metadata": metadata, "messages": messages, "model": "chat"}
+        _, flags = run(
+            self.middleware.chat_completion_files_handler(
+                self.request, body, {"__event_emitter__": mock.AsyncMock()}, self.user
+            )
+        )
+        self.assertEqual([s["document"] for s in flags["sources"]], [[small]])
+
+    def test_the_request_is_built_with_each_whole_file_once(self):
+        # What upstream puts in the prompt comes only from these sources, so a
+        # file listed twice, or also in the model's knowledge, is sent once.
+        small = words(5, "small")
+        self.add_file("small", small)
+        item = attached("small")
+        self.assertEqual(self.chat([item, dict(item)], merged=[dict(item)]), [small])
+
+    # A model whose files reach it through tools only
+
+    def exec_file_context_statement(self):
+        """Run process_chat_payload's own file-context statement."""
+
+        path = self.webui.source / "backend/open_webui/utils/middleware.py"
         payload = next(
             node
-            for node in parsed.body
+            for node in ast.parse(path.read_text(encoding="utf-8")).body
             if isinstance(node, ast.AsyncFunctionDef)
             and node.name == "process_chat_payload"
         )
@@ -1788,299 +1341,681 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
             and isinstance(node.test, ast.Name)
             and node.test.id == "file_context_enabled"
         )
-        # Run the patched statement as the body of a small coroutine.
         runner = ast.parse(
-            "async def run(request, form_data, extra_params, user, metadata,"
-            " sources, file_context_enabled):\n"
-            "    return form_data\n"
+            "async def run_statement(request, form_data, extra_params, user,"
+            " metadata, sources, file_context_enabled):\n"
+            "    return sources\n"
         ).body[0]
         runner.body.insert(0, statement)
-
-        class FixtureConfig:
-            # The packaged retrieval modes.
-            values: ClassVar[dict] = {
-                "rag.enable_hybrid_search": True,
-                "rag.full_context": False,
-                "rag.bypass_embedding_and_retrieval": False,
-            }
-
-            @classmethod
-            async def get_many(cls, *keys):
-                return {key: cls.values.get(key) for key in keys}
-
-        files_handler = mock.AsyncMock(return_value=({}, {"sources": []}))
-        namespace = {
-            "Config": FixtureConfig,
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "chat_completion_files_handler": files_handler,
-            "log": mock.Mock(),
-            "require_file_rag_ready": self.gate.require_file_rag_ready,
-        }
-        exec(  # noqa: S102 - executes one extracted statement from the exact bound source
+        namespace = dict(vars(self.middleware))
+        exec(  # noqa: S102 - executes one statement of the exact patched source
             compile(
                 ast.fix_missing_locations(ast.Module(body=[runner], type_ignores=[])),
-                relative,
+                str(path),
                 "exec",
             ),
             namespace,
         )
-        request = SimpleNamespace(
-            app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object()))
+        return namespace["run_statement"]
+
+    def answer(self, metadata, *, file_context=False):
+        form_data = {
+            "metadata": metadata,
+            "messages": [{"role": "user", "content": "private query"}],
+            "model": "chat",
+        }
+        return run(
+            self.exec_file_context_statement()(
+                self.request,
+                form_data,
+                {"__event_emitter__": mock.AsyncMock()},
+                self.user,
+                metadata,
+                [],
+                file_context,
+            )
         )
 
-        def chat(files, *, file_context=False):
-            return asyncio.run(
-                namespace["run"](
-                    request,
-                    {"messages": []},
+    def test_file_context_off_attachment_chat_refuses_while_closed(self):
+        self.add_file("small", words(5))
+        self.add_file("large", words(30_000))
+        self.folder_files["folder"] = [attached("small")]
+        workspace = {"type": "filesystem", "id": "workspace"}
+        media = {**self.metadata([attached("large")]), "media_file_ids": ["large"]}
+        always = {
+            "nothing": self.metadata([]),
+            "workspace": self.metadata([workspace]),
+            "media": media,
+            "note": self.metadata([{"type": "note", "id": "note-1"}, workspace]),
+        }
+        fits = self.metadata([attached("small")])
+        needs_search = {
+            "large": self.metadata([attached("large")]),
+            "mixed": self.metadata([attached("small"), attached("large")]),
+            "collection": self.metadata([{"type": "collection", "id": "kb"}]),
+            "folder": self.metadata([], merged=[{"type": "folder", "id": "folder"}]),
+            "url": self.metadata([{"type": "url", "url": "https://example.invalid"}]),
+        }
+        for metadata in (*always.values(), fits):
+            self.assertEqual(self.answer(metadata), [])
+        for name, metadata in needs_search.items():
+            with self.subTest(state="closed", files=name):
+                self.assert_refused(self.answer, metadata)
+        self.qualify()
+        for metadata in (*always.values(), fits, *needs_search.values()):
+            self.assertEqual(self.answer(metadata), [])
+        for mode in GLOBAL_MODES:
+            with mock.patch.dict(Config.values, mode):
+                for metadata in always.values():
+                    self.answer(metadata)
+                for metadata in (fits, *needs_search.values()):
+                    self.assert_refused(self.answer, metadata)
+
+    def test_file_context_on_reraises_the_gate_error_and_hides_no_other_error(self):
+        self.add_file("large", words(30_000))
+        metadata = self.metadata([attached("large")])
+        self.assert_refused(self.answer, metadata, file_context=True)
+        self.qualify()
+        self.assertEqual(
+            self.answer(metadata, file_context=True)[0]["document"], ["chunk of large"]
+        )
+        with mock.patch.object(
+            self.middleware,
+            "get_sources_from_items",
+            mock.AsyncMock(side_effect=KeyError("fault")),
+        ):
+            self.assert_refused(self.answer, metadata, file_context=True)
+
+    def main_gate_names(self, parsed):
+        """What main.py's own import statement takes from the gate module."""
+
+        return {
+            alias.name: getattr(self.gate, alias.name)
+            for node in parsed.body
+            if isinstance(node, ast.ImportFrom)
+            and node.module == "open_webui.retrieval.rag_gate"
+            for alias in node.names
+        }
+
+    def test_an_uncaught_gate_error_answers_503_on_every_route(self):
+        path = self.webui.source / "backend/open_webui/main.py"
+        parsed = ast.parse(path.read_text(encoding="utf-8"))
+        handler = next(
+            node
+            for node in parsed.body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "rag_unavailable_handler"
+        )
+        app = fastapi.FastAPI()
+        exec(  # noqa: S102 - executes one definition of the exact patched source
+            compile(ast.Module(body=[handler], type_ignores=[]), str(path), "exec"),
+            {
+                **self.main_gate_names(parsed),
+                "JSONResponse": fastapi.responses.JSONResponse,
+                "Request": fastapi.Request,
+                "app": app,
+            },
+        )
+        error = self.gate.RAGUnavailableError()
+        response = run(app.exception_handlers[type(error)](None, error))
+        self.assertEqual(response.status_code, HTTPStatus.SERVICE_UNAVAILABLE)
+        self.assertEqual(json.loads(response.body), {"detail": str(error)})
+
+    def complete_chat(self, metadata, ask_model):
+        """Run chat completion's direct path around the real files handler."""
+
+        path = self.webui.source / "backend/open_webui/main.py"
+        parsed = ast.parse(path.read_text(encoding="utf-8"))
+        process_chat = next(
+            node
+            for node in ast.walk(parsed)
+            if isinstance(node, ast.AsyncFunctionDef) and node.name == "process_chat"
+        )
+        answer = next(
+            node
+            for node in ast.walk(parsed)
+            if isinstance(node, ast.Try)
+            and isinstance(node.body[-1], ast.Return)
+            and "process_chat(" in ast.unparse(node.body[-1])
+        )
+        completion = ast.parse(
+            "async def chat_completion(request, form_data, user, metadata, model,"
+            " tasks, message_ids):\n    pass\n"
+        ).body[0]
+        completion.body = [answer]
+        statement = self.exec_file_context_statement()
+
+        async def process_chat_payload(request, form_data, user, metadata, _model):
+            sources = await statement(
+                request,
+                form_data,
+                {"__event_emitter__": mock.AsyncMock()},
+                user,
+                metadata,
+                [],
+                True,
+            )
+            return {**form_data, "sources": sources}, metadata, [], False
+
+        class FixtureResponse:
+            pass
+
+        namespace = {
+            **self.main_gate_names(parsed),
+            **dict.fromkeys(
+                ("model_params", "model_capabilities", "default_params"), {}
+            ),
+            "HTTPException": fastapi.HTTPException,
+            "Response": FixtureResponse,
+            "aiohttp": SimpleNamespace(ClientPayloadError=ConnectionError),
+            "apply_chat_model_params": lambda *_args: {},
+            "asyncio": asyncio,
+            "build_chat_response_context": mock.AsyncMock(),
+            "chat_completion_handler": ask_model,
+            "is_new_chat": False,
+            "is_saved_chat_id": lambda _chat_id: False,
+            "log": mock.Mock(),
+            "merge_model_params": lambda *_args: {},
+            "model_controls": {},
+            "model_id": "chat",
+            "process_chat_payload": process_chat_payload,
+            "process_chat_response": mock.AsyncMock(return_value="answer"),
+            "status": fastapi.status,
+            "time": time,
+            "tool_approval_mode": None,
+        }
+        exec(  # noqa: S102 - executes definitions of the exact patched source
+            compile(
+                ast.fix_missing_locations(
+                    ast.Module(body=[process_chat, completion], type_ignores=[])
+                ),
+                str(path),
+                "exec",
+            ),
+            namespace,
+        )
+        metadata = {**metadata, "message_id": None, "model_id": "chat"}
+        return namespace["chat_completion"](
+            self.request,
+            {
+                "metadata": metadata,
+                "messages": [{"role": "user", "content": "private query"}],
+                "model": "chat",
+            },
+            self.user,
+            metadata,
+            {},
+            None,
+            [{"message_id": None}],
+        )
+
+    def test_chat_completion_answers_503_or_asks_the_model(self):
+        self.add_file("small", words(5))
+        self.add_file("large", words(30_000))
+        ask_model = mock.AsyncMock()
+        large = self.metadata([attached("large")], chat_id=None)
+        self.assert_503(self.complete_chat(large, ask_model))
+        ask_model.assert_not_awaited()
+        small = self.metadata([attached("small")], chat_id=None)
+        self.assertEqual(run(self.complete_chat(small, ask_model)), "answer")
+        ask_model.assert_awaited_once()
+
+    # Whole documents the user asked for by name
+
+    def test_mixed_full_context_chat_refuses_while_closed_and_passes_when_qualified(
+        self,
+    ):
+        whole = words(30_000, "whole")
+        self.add_file("full-file", whole)
+        chunk = self.add_file("searched-file", words(30_000))
+        mixed = [attached("full-file", context="full"), attached("searched-file")]
+        self.assert_refused(self.chat, mixed)
+        self.generate_queries.assert_not_awaited()
+        self.qualify()
+        self.assertEqual(self.chat(mixed), [whole, chunk])
+        self.assertEqual(self.reranked, [chunk])
+
+    def test_a_knowledge_base_set_to_the_whole_document_needs_the_qualified_gate(self):
+        self.collections["kb"] = ["one", "two"]
+        self.utils.Knowledges.get_files_by_id = mock.AsyncMock(
+            return_value=[
+                SimpleNamespace(id=text, filename=text, data={"content": text})
+                for text in ("one", "two")
+            ]
+        )
+        knowledge = {"type": "collection", "id": "kb", "context": "full"}
+        self.assert_refused(self.chat, [knowledge])
+        self.qualify()
+        self.assertEqual(self.chat([knowledge]), ["one", "two"])
+
+    def test_all_full_context_chat_passes_when_qualified_but_not_in_global_modes(
+        self,
+    ):
+        texts = [words(30_000, name) for name in ("first", "second")]
+        full = []
+        for index, text in enumerate(texts):
+            self.add_file(f"file-{index}", text)
+            full.append(attached(f"file-{index}", context="full"))
+        self.qualify()
+        self.assertEqual(self.chat(full), texts)
+        self.generate_queries.assert_not_awaited()
+        for mode in GLOBAL_MODES:
+            with self.subTest(mode=mode), mock.patch.dict(Config.values, mode):
+                self.assert_refused(self.chat, full)
+
+
+class BuiltinToolGateTests(RAGGateTestCase):
+    """Every built-in tool passes the gate where the tool list is built."""
+
+    USER = {"id": "fixture-user", "role": "user"}
+
+    def build(self, *functions, metadata=None, model_knowledge=None):
+        metadata = metadata or {}
+        with mock.patch.object(self.tools, "get_builtin_tool_spec", tool_spec):
+            return run(
+                self.tools._build_builtin_tools(
+                    self.request,
+                    {"__user__": self.USER, "__metadata__": metadata},
+                    functions,
                     {},
-                    object(),
-                    {"files": files},
-                    [],
-                    file_context,
+                    {},
+                    metadata.get("files"),
+                    model_knowledge,
                 )
             )
 
-        attached = (
-            [{"type": "note", "id": "chat-note"}],
-            [{"type": "chat", "id": "attached-chat"}],
-            [{"type": "collection", "id": "attached-knowledge"}],
-            [{"type": "file", "id": "attached-file"}],
-            [{"type": "text", "content": "pasted text"}],
-            [{"type": "url", "name": "page"}],
-            [{"type": "filesystem", "id": "workspace"}, {"type": "note", "id": "n"}],
+    def call(self, name, metadata=None, model_knowledge=None, **arguments):
+        # As in a chat with the notes tools, where manage_note may also write.
+        tool = self.build(
+            getattr(self.builtin, name),
+            self.builtin.search_notes,
+            metadata=metadata,
+            model_knowledge=model_knowledge,
+        )[name]["callable"]
+        return run(tool(**arguments))
+
+    def upstream_tool_names(self):
+        path = self.webui.source / "backend/open_webui/utils/tools.py"
+        imports = next(
+            node
+            for node in ast.parse(path.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.ImportFrom)
+            and node.module == "open_webui.tools.builtin"
         )
-        unattached = (None, [], [{"type": "filesystem", "id": "workspace"}])
+        return {alias.name for alias in imports.names}
 
-        self.gate.configure_required_reranker(True)
-        for files in attached:
-            with (
-                self.subTest(gate="closed", files=files),
-                self.assertRaises(self.gate.RAGUnavailableError),
-            ):
-                chat(files)
-        for files in unattached:
-            with self.subTest(gate="closed", files=files):
-                chat(files)
+    def test_the_table_names_exactly_the_builtin_tools_upstream_offers(self):
+        names = self.upstream_tool_names()
+        self.assertGreater(len(names), 50)
+        self.assertEqual(set(self.gate.BUILTIN_TOOL_POLICY), names)
+        gate = self.gate
+        self.assertEqual(
+            {
+                name: policy
+                for name, policy in gate.BUILTIN_TOOL_POLICY.items()
+                if policy != gate.OPEN
+            },
+            {
+                "grep_chat_files": gate.DOCUMENT,
+                "grep_knowledge_files": gate.DOCUMENT,
+                "kb_exec": gate.DOCUMENT,
+                "manage_artifact": gate.DOCUMENT,
+                "query_knowledge_files": gate.DOCUMENT,
+                "view_file": gate.DOCUMENT,
+                "query_chat_files": gate.ASSEMBLY,
+                "manage_note": gate.NOTE_READ,
+                "search_notes": gate.NOTE_SEARCH,
+            },
+        )
 
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        for files in attached + unattached:
-            with self.subTest(gate="qualified", files=files):
-                chat(files)
+    def test_every_builtin_tool_is_bound_through_the_gate(self):
+        # Rebinding at call time starts from __function__, so that function
+        # must be the gated one.
+        self.replace(
+            importlib.import_module("open_webui.utils.subagents"),
+            "get_subagent_models",
+            mock.AsyncMock(return_value=[]),
+        )
+        functions = {
+            name: getattr(self.builtin, name) for name in self.upstream_tool_names()
+        }
+        tools = self.build(*functions.values())
+        self.assertEqual(set(tools), set(functions))
+        for name, function in functions.items():
+            with self.subTest(tool=name):
+                bound = tools[name]["callable"].__function__
+                self.assertIsNot(bound, function)
+                self.assertIs(bound.__wrapped__, function)
+                self.assertEqual(inspect.signature(bound), inspect.signature(function))
 
-        # Qualification does not make a global no-rerank mode safe.
-        for mode, value in (
-            ("rag.full_context", True),
-            ("rag.enable_hybrid_search", False),
-            ("rag.bypass_embedding_and_retrieval", True),
-        ):
-            with mock.patch.dict(FixtureConfig.values, {mode: value}):
-                for files in attached:
-                    with (
-                        self.subTest(gate="qualified", mode=mode, files=files),
-                        self.assertRaises(self.gate.RAGUnavailableError),
-                    ):
-                        chat(files)
-                for files in unattached:
-                    with self.subTest(gate="qualified", mode=mode, files=files):
-                        chat(files)
-        files_handler.assert_not_awaited()
+    def test_a_tool_the_table_does_not_list_is_always_refused(self):
+        called = mock.AsyncMock()
 
-        # File context on hands the chat to the files handler, whose gate
-        # error still propagates.
-        files_handler.side_effect = self.gate.RAGUnavailableError()
-        with self.assertRaises(self.gate.RAGUnavailableError):
-            chat(attached[0], file_context=True)
-        files_handler.assert_awaited_once()
+        async def new_upstream_tool(query: str) -> str:
+            await called(query)
+            return "document text"
 
-    def exec_patched_note_tools(self):
-        """Define the 0005-patched note tools over four stored fixture notes."""
+        self.qualify()
+        tool = self.build(new_upstream_tool)["new_upstream_tool"]["callable"]
+        self.assert_tool_refused(run(tool(query="q")))
+        called.assert_not_awaited()
 
-        stored = {
+    def test_document_tools_refuse_while_closed_and_run_when_qualified(self):
+        documents = [
+            name
+            for name, policy in self.gate.BUILTIN_TOOL_POLICY.items()
+            if policy == self.gate.DOCUMENT
+        ]
+        for name in documents:
+            reader = mock.AsyncMock(return_value="document text")
+
+            async def function(reader=reader):
+                return await reader()
+
+            function.__name__ = name
+            tool = self.build(function)[name]["callable"]
+            with self.subTest(tool=name):
+                self.gate.close_required_reranker()
+                self.assert_tool_refused(run(tool()))
+                self.qualify()
+                self.assertEqual(run(tool()), "document text")
+                for mode in GLOBAL_MODES:
+                    with mock.patch.dict(Config.values, mode):
+                        self.assert_tool_refused(run(tool()))
+                reader.assert_awaited_once()
+
+    def test_open_tools_run_while_closed_and_keep_their_result(self):
+        async def view_chat(chat_id: str) -> dict:
+            return {"id": chat_id}
+
+        def get_current_timestamp() -> str:
+            return "now"
+
+        tools = self.build(view_chat, get_current_timestamp)
+        self.assertEqual(run(tools["view_chat"]["callable"](chat_id="a")), {"id": "a"})
+        self.assertEqual(run(tools["get_current_timestamp"]["callable"]()), "now")
+
+    def test_builtin_knowledge_tools_refuse_while_closed_and_read_when_qualified(self):
+        # The real tools, for a tools-only model with one large attached file.
+        text = "The brass key opens the seed cabinet. " + words(30_000)
+        chunk = self.add_file("file-1", text)
+        metadata = self.metadata([attached("file-1")])
+        self.replace(
+            self.builtin, "_has_read_access_to_file", mock.AsyncMock(return_value=True)
+        )
+        self.replace(
+            self.builtin,
+            "_grep_file_models",
+            lambda files, *_args: json.dumps([f.data["content"][:40] for f in files]),
+        )
+        self.replace(
+            self.builtin,
+            "Groups",
+            SimpleNamespace(get_groups_by_member_id=mock.AsyncMock(return_value=[])),
+        )
+        self.replace(
+            sys.modules["open_webui.models.knowledge"],
+            "Knowledges",
+            SimpleNamespace(get_knowledges_by_file_id=mock.AsyncMock(return_value=[])),
+        )
+        calls = {
+            "query_chat_files": ({"query": "cabinet"}, chunk),
+            "grep_chat_files": ({"pattern": "brass"}, "brass key"),
+            "grep_knowledge_files": (
+                {"pattern": "brass", "file_id": "file-1"},
+                "brass key",
+            ),
+            "view_file": ({"file_id": "file-1"}, "brass key"),
+        }
+        for name, (arguments, _) in calls.items():
+            with self.subTest(state="closed", tool=name):
+                self.assert_tool_refused(self.call(name, metadata, **arguments))
+        self.qualify()
+        for name, (arguments, expected) in calls.items():
+            with self.subTest(state="qualified", tool=name):
+                self.assertIn(expected, self.call(name, metadata, **arguments))
+
+    def test_query_knowledge_files_reranks_and_reports_a_failed_search(self):
+        chunk = self.add_file("file-1", words(5))
+        knowledge = [{"type": "file", "id": "file-1", "source": "model"}]
+        self.replace(
+            self.builtin,
+            "Groups",
+            SimpleNamespace(get_groups_by_member_id=mock.AsyncMock(return_value=[])),
+        )
+
+        def ask():
+            return self.call(
+                "query_knowledge_files", {}, knowledge, query="private query"
+            )
+
+        self.assert_tool_refused(ask())
+        self.vector_store.get.assert_not_awaited()
+        self.qualify()
+        self.assertEqual([c["content"] for c in json.loads(ask())], [chunk])
+        self.collections["file-file-1"] = OSError("fault")
+        self.assert_tool_refused(ask())
+
+    def test_query_chat_files_follows_the_attached_file_rules(self):
+        small, large = words(5, "small"), words(30_000, "large")
+        self.add_file("small", small)
+        large_chunk = self.add_file("large", large)
+
+        def ask(files, **arguments):
+            return json.loads(
+                self.call(
+                    "query_chat_files",
+                    self.metadata(files, chat_id=TEMPORARY_CHAT),
+                    query="private query",
+                    **arguments,
+                )
+            )
+
+        both = [attached("large"), attached("small")]
+        # A tools-only model still gets its small file on a later turn.
+        for _turn in range(2):
+            self.assertEqual([c["content"] for c in ask(both[1:])], [small])
+        self.assertEqual(ask(both)["status"], 503)
+        # Asking for one file does not count the others against it.
+        self.assertEqual([c["content"] for c in ask(both, file_id="small")], [small])
+        self.qualify()
+        # The count limits passages, never the files that go whole.
+        self.assertEqual(
+            [c["content"] for c in ask(both, count=1)], [small, large_chunk]
+        )
+
+    def test_a_tools_only_model_is_offered_its_file_tools_on_later_turns(self):
+        model = {"info": {"meta": {"capabilities": {"file_context": False}}}}
+        Config.values = {**Config.values, "user.permissions": {}}
+        self.replace(
+            self.tools,
+            "get_permissions",
+            mock.AsyncMock(return_value={"chat": {"file_upload": True}}),
+        )
+        self.replace(self.tools, "get_builtin_tool_spec", tool_spec)
+        for turn in (1, 2):
+            metadata = {
+                **self.metadata([attached("small")], chat_id=SAVED_CHAT),
+                "session_id": "session",
+                "user_message": {"files": [attached("small")] if turn == 1 else []},
+            }
+            tools = run(
+                self.tools.get_builtin_tools(
+                    self.request,
+                    {"__user__": self.USER, "__metadata__": metadata},
+                    {},
+                    model,
+                )
+            )
+            with self.subTest(turn=turn):
+                self.assertLessEqual(
+                    {"list_chat_files", "query_chat_files", "view_file"}, set(tools)
+                )
+
+    def test_rebinding_at_call_time_keeps_the_gate_and_the_types(self):
+        received = []
+
+        async def view_file(file_id: str, offset: int = 0) -> str:
+            received.append((file_id, offset))
+            return "document text"
+
+        tool = self.build(view_file)["view_file"]["callable"]
+        updated = run(self.tools.get_updated_tool_function(tool, {"__messages__": []}))
+        self.assert_tool_refused(run(updated(file_id="a")))
+        self.qualify()
+        self.assertEqual(run(updated(file_id="a", offset="3")), "document text")
+        self.assertEqual(received, [("a", 3)])
+
+    def test_the_mcp_route_answers_with_the_gate_error(self):
+        # A call from outside a chat uses the same tool list.
+        mcp = self.webui["routers.mcp"]
+        self.replace(self.tools, "get_builtin_tool_spec", tool_spec)
+        self.replace(
+            self.tools, "get_permissions", mock.AsyncMock(return_value={"chat": {}})
+        )
+        user = SimpleNamespace(**self.USER, model_dump=lambda: self.USER)
+        self.replace(mcp, "get_system_oauth_token", mock.AsyncMock(return_value=None))
+        self.replace(self.middleware, "prepare_tool_call", lambda *_a, **_k: None)
+        self.replace(
+            self.middleware,
+            "requires_tool_approval",
+            mock.AsyncMock(return_value=False),
+        )
+        self.replace(
+            self.middleware,
+            "process_tool_result",
+            mock.AsyncMock(side_effect=lambda _r, _n, result, *_a: (result, [], [])),
+        )
+        self.files["file-1"] = SimpleNamespace(id="file-1")
+        request = SimpleNamespace(
+            app=self.request.app,
+            state=SimpleNamespace(),
+            json=mock.AsyncMock(
+                return_value={
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "view_file", "arguments": {}},
+                }
+            ),
+        )
+        response = run(mcp.handle_tools(request, None, user))
+        result = json.loads(response.body)["result"]
+        self.assert_tool_refused(result["content"][0]["text"])
+        self.file_records.get_file_by_id.assert_not_awaited()
+
+    # Notes
+
+    def add_notes(self):
+        self.stored_notes = {
             note_id: SimpleNamespace(
                 id=note_id,
                 title=note_id,
                 user_id="fixture-user",
                 created_at=1,
                 updated_at=1,
-                data={"content": {"md": f"seed cabinet text of {note_id}"}},
+                meta={},
+                data={
+                    "content": {"md": f"text of {note_id}"},
+                    "pages": [
+                        {
+                            "id": "p",
+                            "title": "P",
+                            "content": {"md": f"text of {note_id}"},
+                        }
+                    ],
+                },
             )
             for note_id in ("model-note", "folder-note", "chat-note", "own-note")
         }
-        notes = SimpleNamespace(
-            get_note_by_id=mock.AsyncMock(side_effect=lambda note_id: stored[note_id]),
+        links = [
+            {
+                "note_id": note_id,
+                "note_title": note_id,
+                "page_id": "p",
+                "page_title": "P",
+                "context": f"text of {note_id}",
+            }
+            for note_id in ("model-note", "own-note")
+        ]
+        self.note_records = SimpleNamespace(
+            get_note_by_id=mock.AsyncMock(side_effect=self.stored_notes.get),
             search_notes=mock.AsyncMock(
-                return_value=SimpleNamespace(items=list(stored.values()))
+                return_value=SimpleNamespace(items=list(self.stored_notes.values()))
             ),
+            get_backlinks=mock.AsyncMock(return_value=links),
         )
-        access_grants = types.ModuleType("open_webui.models.access_grants")
-        vars(access_grants).update(AccessGrants=object())
-        namespace = {
-            "Groups": SimpleNamespace(
-                get_groups_by_member_id=mock.AsyncMock(return_value=[])
-            ),
-            "JSONCodec": json,
-            "Notes": notes,
-            "Optional": typing.Optional,
-            "RAG_UNAVAILABLE_DETAIL": self.gate.RAG_UNAVAILABLE_DETAIL,
-            "RAGUnavailableError": self.gate.RAGUnavailableError,
-            "Request": object,
-            "log": mock.Mock(),
-            "require_required_reranker": self.gate.require_required_reranker,
-        }
-        self.exec_patched_definitions(
-            "backend/open_webui/tools/builtin.py",
-            {"view_note", "search_notes"} | BUILTIN_GATE_HELPERS,
-            namespace,
+        self.replace(self.builtin, "Notes", self.note_records)
+        self.replace(self.builtin, "has_note_access", mock.AsyncMock(return_value=True))
+        self.replace(self.builtin, "matching_page", lambda data, _q: data["pages"][0])
+        self.replace(self.builtin, "_note_pages", lambda _data: [])
+        self.replace(self.builtin, "get_content_links", lambda _content: [])
+        self.replace(self.builtin, "NotePageConflict", KeyError)
+        self.replace(self.builtin, "get_page", lambda data, _page: data["pages"][0])
+        self.replace(
+            self.builtin,
+            "Groups",
+            SimpleNamespace(get_groups_by_member_id=mock.AsyncMock(return_value=[])),
         )
-        return namespace, notes, stored, access_grants
 
-    def test_knowledge_attached_notes_refuse_while_closed_but_personal_notes_stay(
-        self,
-    ):
-        # Notes attached to the model or its folder as knowledge are gated:
-        # view_note refuses them and search_notes omits them while the gate is
-        # closed. Unattached notes stay readable. Chat-sourced notes exist only
-        # on a model whose file context is off, where the closed gate refuses
-        # the chat in process_chat_payload, so the note gate does not filter
-        # them. A qualified gate allows every note.
-        namespace, notes, stored, access_grants = self.exec_patched_note_tools()
+    def test_knowledge_attached_notes_refuse_while_closed_but_personal_notes_stay(self):
+        self.add_notes()
         knowledge = [
             {"type": "note", "id": "model-note", "source": "model"},
             {"type": "note", "id": "folder-note", "source": "folder"},
             {"type": "note", "id": "chat-note", "source": "chat"},
         ]
-        request = SimpleNamespace(
-            app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object()))
-        )
-        user = {"id": "fixture-user", "role": "user"}
-        refusal = {
-            "error": self.gate.RAG_UNAVAILABLE_DETAIL,
-            "status": HTTPStatus.SERVICE_UNAVAILABLE,
-        }
+        gated, personal = ("model-note", "folder-note"), ("chat-note", "own-note")
 
-        def view(note_id):
-            with mock.patch.dict(
-                sys.modules, {"open_webui.models.access_grants": access_grants}
-            ):
-                return json.loads(
-                    asyncio.run(
-                        namespace["view_note"](
-                            note_id,
-                            __request__=request,
-                            __user__=user,
-                            __model_knowledge__=knowledge,
-                        )
-                    )
-                )
+        def manage(note_id, method="view"):
+            return self.call(
+                "manage_note", {}, knowledge, method=method, note_id=note_id
+            )
 
         def search():
-            result = asyncio.run(
-                namespace["search_notes"](
-                    "seed cabinet",
-                    count=5,
-                    __request__=request,
-                    __user__=user,
-                    __model_knowledge__=knowledge,
+            return [
+                note["id"]
+                for note in json.loads(
+                    self.call("search_notes", {}, knowledge, query="text")
                 )
+            ]
+
+        for note_id in gated:
+            for method in ("view", "update"):
+                with self.subTest(note=note_id, method=method):
+                    self.assert_tool_refused(manage(note_id, method))
+        self.note_records.get_note_by_id.assert_not_awaited()
+        for note_id in personal:
+            note = json.loads(manage(note_id))
+            self.assertEqual(note["content"], f"text of {note_id}")
+            self.assertEqual(
+                [link["note_id"] for link in note["backlinks"]], ["own-note"]
             )
-            return [note["id"] for note in json.loads(result)]
+        self.assertEqual(search(), list(personal))
+        with mock.patch.dict(Config.values, {"rag.full_context": True}):
+            self.assert_tool_refused(manage("model-note"))
 
-        self.gate.configure_required_reranker(True)
-        for note_id in ("model-note", "folder-note"):
-            with self.subTest(gate="closed", note=note_id):
-                self.assertEqual(view(note_id), refusal)
-        notes.get_note_by_id.assert_not_awaited()
-        for note_id in ("chat-note", "own-note"):
-            with self.subTest(gate="closed", note=note_id):
-                self.assertIn(note_id, view(note_id)["content"])
-        self.assertEqual(search(), ["chat-note", "own-note"])
-
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        for note_id in stored:
-            with self.subTest(gate="qualified", note=note_id):
-                self.assertIn(note_id, view(note_id)["content"])
-        self.assertEqual(search(), list(stored))
+        self.qualify()
+        for note_id in self.stored_notes:
+            self.assertIn(note_id, json.loads(manage(note_id))["content"])
+        self.assertEqual(len(json.loads(manage("own-note"))["backlinks"]), 2)
+        self.assertEqual(search(), list(self.stored_notes))
 
     def test_attached_knowledge_reaches_the_wrapped_note_tools(self):
-        # Upstream derives __model_knowledge__ on the server: get_builtin_tools
-        # collects the model's and the folder's knowledge, and the chat's
-        # attached notes when file context is off, then binds that list into
-        # each builtin tool with functools.partial. The model supplies only the
-        # tool's own arguments. Through that wiring, the closed gate refuses
-        # the model's and the folder's notes and allows the rest; a qualified
-        # gate allows every note.
-        builtin, notes, stored, access_grants = self.exec_patched_note_tools()
-
-        class FixtureConfig:
-            # Notes enabled; every other builtin category off.
-            @classmethod
-            async def get_many(cls, *keys):
-                return {key: key == "notes.enable" for key in keys}
-
-            @classmethod
-            async def get(cls, _key):
-                return {}
-
-        def uncalled_tool(name):
-            async def tool(**_kwargs):
-                raise AssertionError(f"{name} was called")
-
-            tool.__name__ = name
-            return tool
-
-        namespace = {
-            "Awaitable": typing.Awaitable,
-            "Callable": typing.Callable,
-            "Config": FixtureConfig,
-            "Request": object,
-            "cache": functools.cache,
-            "get_args": typing.get_args,
-            # The OpenAI spec needs langchain; the wiring does not read it.
-            "get_builtin_tool_spec": lambda _function: {},
-            "get_type_hints": typing.get_type_hints,
-            "has_permission": mock.AsyncMock(return_value=True),
-            "inspect": inspect,
-            "partial": functools.partial,
-            "search_notes": builtin["search_notes"],
-            "update_wrapper": functools.update_wrapper,
-            "view_note": builtin["view_note"],
-            **{
-                name: uncalled_tool(name)
-                for name in (
-                    "grep_knowledge_files",
-                    "list_knowledge",
-                    "query_knowledge_files",
-                    "replace_note_content",
-                    "search_knowledge_files",
-                    "write_note",
-                )
-            },
-        }
-        wiring = {
-            "get_async_tool_function_and_apply_extra_params",
-            "get_attached_knowledge",
-            "get_builtin_function_introspection",
-            "get_builtin_tools",
-        }
-        self.assertEqual(
-            self.exec_patched_definitions(
-                "backend/open_webui/utils/tools.py", wiring, namespace
-            ),
-            wiring,
+        # The server derives the attached knowledge from the model, the folder,
+        # and the chat. The model supplies only the tool's own arguments.
+        self.add_notes()
+        Config.values = {**Config.values, "notes.enable": True, "user.permissions": {}}
+        self.replace(
+            self.tools,
+            "get_permissions",
+            mock.AsyncMock(return_value={"features": {"notes": True}, "chat": {}}),
         )
-
+        self.replace(self.tools, "get_builtin_tool_spec", tool_spec)
         model = {
             "info": {
                 "meta": {
                     "knowledge": [{"type": "note", "id": "model-note"}],
                     "capabilities": {"file_context": False},
-                    "builtinTools": {
-                        "time": False,
-                        "user_input": False,
-                        "chats": False,
-                        "tasks": False,
-                    },
                 }
             }
         }
@@ -2088,99 +2023,513 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
             "folder_knowledge": [{"type": "note", "id": "folder-note"}],
             "files": [{"type": "note", "id": "chat-note"}],
         }
-        request = SimpleNamespace(
-            app=SimpleNamespace(state=SimpleNamespace(RERANKING_FUNCTION=object())),
-            state=SimpleNamespace(),
-        )
-        env = types.ModuleType("open_webui.env")
-        env.ENABLE_KB_EXEC = False
-        with mock.patch.dict(sys.modules, {"open_webui.env": env}):
-            tools = asyncio.run(
-                namespace["get_builtin_tools"](
-                    request,
-                    {
-                        "__user__": {"id": "fixture-user", "role": "user"},
-                        "__metadata__": metadata,
-                    },
-                    features={},
-                    model=model,
-                )
+        tools = run(
+            self.tools.get_builtin_tools(
+                self.request,
+                {"__user__": self.USER, "__metadata__": metadata},
+                {},
+                model,
             )
-        view_note = tools["view_note"]["callable"]
-        search_notes = tools["search_notes"]["callable"]
-        for tool in (view_note, search_notes):
-            with self.subTest(tool=tool.__name__):
-                self.assertNotIn(
-                    "__model_knowledge__", inspect.signature(tool).parameters
-                )
+        )
+        view, search = (tools[n]["callable"] for n in ("manage_note", "search_notes"))
+        self.assertNotIn("__metadata__", inspect.signature(view).parameters)
+        for note_id in ("model-note", "folder-note"):
+            self.assert_tool_refused(run(view(method="view", note_id=note_id)))
+        for note_id in ("chat-note", "own-note"):
+            self.assertIn(
+                note_id,
+                json.loads(run(view(method="view", note_id=note_id)))["content"],
+            )
+        self.assertEqual(
+            [note["id"] for note in json.loads(run(search(query="text")))],
+            ["chat-note", "own-note"],
+        )
 
-        refusal = {
-            "error": self.gate.RAG_UNAVAILABLE_DETAIL,
-            "status": HTTPStatus.SERVICE_UNAVAILABLE,
+
+class PickedUpItemTests(RAGGateTestCase):
+    """Files that a request picks up, there and in the requests that follow."""
+
+    USER = {"id": "fixture-user", "role": "user"}
+    NOTE = {"type": "note", "id": "note-1", "name": "Note"}
+    LATER_CHAT = "6f1d2c0a-9f8e-4b7d-8c6b-5a4938271605"
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.subagents = cls.webui["utils.subagents"]
+        cls.timers = cls.webui["utils.timers"]
+        cls.tool_approval = cls.webui["utils.tool_approval"]
+        cls.join_files = staticmethod(cls.exec_join_statements())
+
+    def setUp(self):
+        super().setUp()
+        self.text = words(5, "attached")
+        self.add_file("attached", self.text)
+        self.knowledge_text = words(5, "knowledge")
+        self.knowledge_chunk = self.add_file("knowledge", self.knowledge_text)
+        self.knowledge = [attached("knowledge"), dict(self.NOTE)]
+        self.record.insert(SAVED_CHAT, "attached")
+
+        self.folder = None
+        self.inlet_filter = lambda form_data: form_data
+        self.sent = []
+        self.request.app.state.redis = None
+        self.request.app.state.CHAT_COMPLETION_HANDLER = mock.AsyncMock(
+            side_effect=lambda _request, form_data, user: self.sent.append(
+                stored(form_data)
+            )
+        )
+        self.chats = mock.AsyncMock()
+        self.chats.get_chat_folder_id.side_effect = lambda *_args: self.folder
+        self.chats.get_messages_map_by_chat_id.return_value = {}
+        self.chats.get_chat_by_id.return_value = None
+        for module in (
+            self.middleware,
+            self.subagents,
+            self.timers,
+            self.tool_approval,
+        ):
+            self.replace(module, "Chats", self.chats)
+        for module in (self.subagents, self.timers, self.tool_approval):
+            self.replace(module, "machine_id_of", lambda _source: None)
+
+    @classmethod
+    def exec_join_statements(cls):
+        """Run process_chat_payload's own statements that build the file list."""
+
+        path = cls.webui.source / "backend/open_webui/utils/middleware.py"
+        payload = next(
+            node
+            for node in ast.parse(path.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.AsyncFunctionDef)
+            and node.name == "process_chat_payload"
+        )
+        sources = [ast.unparse(node) for node in payload.body]
+
+        def find(pattern):
+            return next(
+                index
+                for index, source in enumerate(sources)
+                if re.match(pattern, source)
+            )
+
+        first = find(r"form_data\['files'\] = ")
+        last = find(r"try:\n    form_data = await process_pipeline_inlet_filter")
+        pop = find(r"files = form_data\.pop\('files'")
+        update = find(r"metadata\.update\(\n?\{'model_id'")
+        dedupe = find(r"if files:\n    files = ")
+        runner = ast.parse(
+            "async def join_files(request, form_data, user, metadata, model,"
+            " event_emitter, models=None, tool_ids=None, skill_ids=None,"
+            " machine_id=None, features=None):\n    return metadata\n"
+        ).body[0]
+        runner.body[:0] = [
+            *payload.body[first : last + 1],
+            payload.body[pop],
+            payload.body[dedupe],
+            payload.body[update],
+        ]
+        namespace = dict(vars(cls.middleware))
+        exec(  # noqa: S102 - executes statements of the exact patched source
+            compile(
+                ast.fix_missing_locations(ast.Module(body=[runner], type_ignores=[])),
+                str(path),
+                "exec",
+            ),
+            namespace,
+        )
+        return namespace["join_files"]
+
+    def turn(self, files, *, knowledge=(), chat_id=SAVED_CHAT, media=()):
+        """The metadata of one legacy-mode turn, after files joined the request."""
+
+        async def inlet_filter(_request, form_data, _user, _models):
+            return self.inlet_filter(form_data)
+
+        folder = SimpleNamespace(id=self.folder, data={"files": []})
+        self.join_files.__globals__.update(
+            Chats=self.chats,
+            Folders=SimpleNamespace(
+                get_folder_by_id=mock.AsyncMock(return_value=folder)
+            ),
+            has_folder_access=mock.AsyncMock(return_value=True),
+            process_pipeline_inlet_filter=inlet_filter,
+        )
+        return run(
+            self.join_files(
+                self.request,
+                {
+                    "files": files,
+                    "messages": [{"role": "user", "content": "private query"}],
+                    "model": "chat",
+                },
+                self.user,
+                {
+                    "chat_id": chat_id,
+                    "media_file_ids": list(media),
+                    "params": {"function_calling": "legacy"},
+                },
+                {"info": {"meta": {"knowledge": list(knowledge)}}},
+                mock.AsyncMock(),
+            )
+        )
+
+    def assert_searched(self, metadata, expected):
+        """Refused while closed; and what a qualified gate sends."""
+
+        self.gate.close_required_reranker()
+        self.assert_refused(self.send, metadata)
+        self.qualify()
+        self.assertEqual(self.send(metadata), expected)
+        self.gate.close_required_reranker()
+
+    def assert_whole(self, metadata, expected):
+        for state in ("closed", "qualified"):
+            if state == "qualified":
+                self.qualify()
+            with self.subTest(state=state):
+                self.assertEqual(self.send(metadata), expected)
+        self.gate.close_required_reranker()
+
+    def test_only_what_the_request_came_with_counts_as_attached(self):
+        self.add_file("unrecorded", words(5))
+        self.record.insert(SAVED_CHAT, "image")
+        self.folder = "folder"
+        self.folder_files["folder"] = []
+        web = {"type": "web_search", "name": "web", "collection_name": "web"}
+        filtered = attached("filtered")
+        self.record.insert(SAVED_CHAT, "filtered")
+        self.inlet_filter = lambda form_data: {
+            **form_data,
+            "files": [*form_data["files"], web, filtered],
+        }
+        incoming = [attached(name) for name in ("attached", "image", "unrecorded")]
+        metadata = self.turn(incoming, knowledge=self.knowledge, media=["image"])
+        self.assertEqual(metadata["attached_items"], [attached("attached")])
+        mark = {self.gate.PICKED_UP: True}
+        self.assertCountEqual(
+            metadata["files"],
+            [
+                *incoming,
+                {"type": "folder", "id": "folder", **mark},
+                *({**item, **mark} for item in self.knowledge),
+                {**web, **mark},
+                {**filtered, **mark},
+            ],
+        )
+
+    def test_the_models_own_settings_and_the_request_stay_unchanged(self):
+        knowledge = stored(self.knowledge)
+        files = [attached("attached")]
+        self.turn(files, knowledge=self.knowledge)
+        self.assertEqual(self.knowledge, knowledge)
+        # A chat with several models gives each of them the same list.
+        self.assertEqual(files, [attached("attached")])
+        self.assertEqual(self.turn(files)["files"], [attached("attached")])
+
+    def test_a_file_both_attached_and_in_the_models_knowledge_is_attached(self):
+        metadata = self.turn(
+            [attached("attached")], knowledge=[attached("attached", legacy=True)]
+        )
+        self.assert_whole(metadata, [self.text])
+        # Also after an earlier request picked it up.
+        earlier = attached("attached", **{self.gate.PICKED_UP: True})
+        metadata = self.turn(
+            [earlier, attached("attached")], knowledge=[attached("attached")]
+        )
+        self.assert_whole(metadata, [self.text])
+
+    def test_a_later_turn_with_the_same_knowledge_lists_each_item_once(self):
+        self.add_file("both", words(5))
+        self.record.insert(SAVED_CHAT, "both")
+        files = [attached("attached"), attached("both")]
+        knowledge = [*self.knowledge, attached("both")]
+        expected = [
+            *files,
+            *({**item, self.gate.PICKED_UP: True} for item in self.knowledge),
+        ]
+        for turn in (1, 2, 3):
+            metadata = self.turn(files, knowledge=knowledge)
+            with self.subTest(turn=turn):
+                self.assertEqual(metadata["files"], expected)
+                self.assertEqual(
+                    metadata["attached_items"], [attached("attached"), attached("both")]
+                )
+            files = stored(metadata["files"])
+
+    # A helper
+
+    def delegate(self, metadata, *file_ids):
+        """Start a helper with these files; return the request it sends."""
+
+        self.sent.clear()
+        self.chats.insert_new_chat.reset_mock()
+        self.chats.get_message_by_id_and_message_id.return_value = {
+            "content": "done",
+            "done": True,
         }
 
-        def view(note_id):
-            with mock.patch.dict(
-                sys.modules, {"open_webui.models.access_grants": access_grants}
-            ):
-                return json.loads(asyncio.run(view_note(note_id=note_id)))
+        async def create_run(_redis, work, **_ids):
+            return None, asyncio.ensure_future(work)
 
-        def search():
-            result = asyncio.run(search_notes(query="seed cabinet", count=5))
-            return [note["id"] for note in json.loads(result)]
+        with (
+            mock.patch.object(self.subagents, "create_run", create_run),
+            mock.patch.object(
+                self.subagents,
+                "_build_request",
+                mock.AsyncMock(return_value=SimpleNamespace(state=SimpleNamespace())),
+            ),
+            mock.patch.object(
+                sys.modules["open_webui.socket.main"], "sio", mock.AsyncMock()
+            ),
+        ):
+            answer = run(
+                self.subagents.delegate(
+                    "task",
+                    "",
+                    file_ids=list(file_ids),
+                    background=False,
+                    request=self.request,
+                    user_data=self.USER,
+                    metadata={**metadata, "model_id": "chat"},
+                    parent_chat_id=SAVED_CHAT,
+                    parent_message_id="message",
+                )
+            )
+        self.assertIn("done", answer)
+        (request,) = self.sent
+        return request
 
-        self.gate.configure_required_reranker(True)
-        for note_id in ("model-note", "folder-note"):
-            with self.subTest(gate="closed", note=note_id):
-                self.assertEqual(view(note_id), refusal)
-        notes.get_note_by_id.assert_not_awaited()
-        for note_id in ("chat-note", "own-note"):
-            with self.subTest(gate="closed", note=note_id):
-                self.assertIn(note_id, view(note_id)["content"])
-        self.assertEqual(search(), ["chat-note", "own-note"])
+    def store_helper_chat(self, chat_id, request, *, rows):
+        """Store the helper's chat; a copy of it has no file rows."""
 
-        self.gate.qualify_required_reranker([0.91, 0.08])
-        for note_id in stored:
-            with self.subTest(gate="qualified", note=note_id):
-                self.assertIn(note_id, view(note_id)["content"])
-        self.assertEqual(search(), list(stored))
+        files = stored(request["user_message"]["files"])
+        self.record.insert_message(chat_id, "user", files)
+        if rows:
+            self.record.insert(chat_id, *(item["id"] for item in files))
+
+    def test_a_knowledge_item_handed_to_a_helper_is_not_attached(self):
+        parent = self.turn([], knowledge=self.knowledge)
+        for file_id, expected in (
+            ("knowledge", [self.knowledge_chunk]),
+            ("note-1", [self.note_text]),
+        ):
+            request = self.delegate(parent, file_id)
+            self.assertEqual([item["id"] for item in request["files"]], [file_id])
+            for rows in (True, False):
+                chat_id = f"{file_id}-{rows}"
+                self.store_helper_chat(chat_id, request, rows=rows)
+                metadata = self.turn(stored(request["files"]), chat_id=chat_id)
+                with self.subTest(file=file_id, rows=rows):
+                    self.assertEqual(metadata["attached_items"], [])
+                    self.assert_searched(metadata, expected)
+            # The helper's stored chat keeps the item as it was handed over.
+            form = self.chats.insert_new_chat.call_args.args[2].chat
+            self.assertEqual(stored(form["files"]), request["files"])
+
+            # The helper's model may have the same item in its own knowledge.
+            metadata = self.turn(stored(request["files"]), knowledge=self.knowledge)
+            self.assertEqual(metadata["attached_items"], [])
+            for item in metadata["files"]:
+                self.assertIs(item[self.gate.PICKED_UP], True)
+
+    def test_a_file_the_user_attached_and_a_helper_received_goes_whole(self):
+        parent = self.turn([attached("attached")], knowledge=self.knowledge)
+        request = self.delegate(parent, "attached")
+        for rows in (True, False):
+            chat_id = f"attached-{rows}"
+            self.store_helper_chat(chat_id, request, rows=rows)
+            metadata = self.turn(stored(request["files"]), chat_id=chat_id)
+            with self.subTest(rows=rows):
+                self.assert_whole(metadata, [self.text])
+
+    # A timer, and a reply that waited for the user's approval
+
+    def fire_timer(self, metadata):
+        """Set a timer in this turn, let it fire, and return its request."""
+
+        self.sent.clear()
+        run(
+            self.timers.create_timer(
+                prompt="later",
+                at="5m",
+                cancel_on=None,
+                request=self.request,
+                user_data=self.USER,
+                metadata={**metadata, "model_id": "chat"},
+                parent_chat_id=SAVED_CHAT,
+                parent_message_id="message",
+            )
+        )
+        created = self.chats.insert_new_chat.call_args
+        meta = stored(created.kwargs["internal_meta"])
+        self.chats.get_chat_by_id.return_value = SimpleNamespace(
+            user_id="fixture-user", meta={**meta, "status": "running"}
+        )
+        self.chats.get_message_by_id_and_message_id.return_value = {"content": "later"}
+        session = mock.AsyncMock()
+        session.bind = SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+        session.execute.return_value = SimpleNamespace(
+            scalar_one_or_none=lambda: SimpleNamespace(id=SAVED_CHAT)
+        )
+        session.get.return_value = None
+        database = mock.MagicMock()
+        database.return_value.__aenter__.return_value = session
+        messages = mock.AsyncMock()
+        messages.get_messages_map_by_chat_id.return_value = {}
+        with (
+            mock.patch.multiple(
+                self.timers,
+                get_async_db=database,
+                select=mock.MagicMock(),
+                Chat=mock.MagicMock(),
+                ChatMessages=messages,
+                Users=mock.AsyncMock(),
+                has_active_runs=mock.AsyncMock(return_value=False),
+            ),
+            mock.patch.object(
+                self.subagents,
+                "build_internal_request",
+                mock.AsyncMock(return_value=SimpleNamespace(state=SimpleNamespace())),
+            ),
+            mock.patch.object(
+                sys.modules["open_webui.socket.main"], "sio", mock.AsyncMock()
+            ),
+        ):
+            run(self.timers.execute_due_timer(self.request.app, "timer"))
+        (request,) = self.sent
+        return request
+
+    def resume_after_approval(self, metadata):
+        """Pause this turn's reply for approval; return the resumed request."""
+
+        with mock.patch.object(
+            self.middleware, "get_event_emitter", mock.AsyncMock(return_value=None)
+        ):
+            run(
+                self.middleware.pause_for_tool_approval(
+                    SAVED_CHAT, "message", [], {}, metadata
+                )
+            )
+        saved = self.chats.upsert_message_to_chat_by_id_and_message_id.call_args.args
+        self.chats.get_message_by_id_and_message_id.return_value = {
+            **stored(saved[2]),
+            "model": "chat",
+            "parentId": "question",
+        }
+        chat = SimpleNamespace(user_id="fixture-user", chat={}, variables={})
+        users = SimpleNamespace(get_user_by_id=mock.AsyncMock(return_value=None))
+        with mock.patch.object(self.tool_approval, "Users", users):
+            return stored(
+                run(
+                    self.tool_approval.build_tool_approval_resume_payload(
+                        SAVED_CHAT, "message", chat=chat
+                    )
+                )
+            )
+
+    def test_a_timer_and_a_resumed_reply_keep_what_counts_as_attached(self):
+        for follow_up in (self.fire_timer, self.resume_after_approval):
+            with self.subTest(follow_up=follow_up.__name__):
+                first = self.turn([], knowledge=self.knowledge)
+                request = follow_up(first)
+                self.assertEqual(request["files"], first["files"])
+                self.assertEqual(len(request["files"]), 2)
+                # Even once the chat's record lists the file.
+                self.record.insert(self.LATER_CHAT + follow_up.__name__, "knowledge")
+                for item, expected in zip(
+                    request["files"],
+                    ([self.knowledge_chunk], [self.note_text]),
+                    strict=True,
+                ):
+                    later = self.turn(
+                        [item], chat_id=self.LATER_CHAT + follow_up.__name__
+                    )
+                    self.assertEqual(later["attached_items"], [])
+                    self.assert_searched(later, expected)
+
+                # A file that the user attached still counts there.
+                first = self.turn([attached("attached")], knowledge=self.knowledge)
+                later = self.turn(follow_up(first)["files"])
+                self.assertEqual(later["attached_items"], [attached("attached")])
+                later = self.turn(follow_up(self.turn([attached("attached")]))["files"])
+                self.assert_whole(later, [self.text])
+
+
+class ModelDefaultsTests(RAGGateTestCase):
+    def packaged_default(self):
+        text = (PACKAGE_DIR / "open-webui.env").read_text(encoding="utf-8")
+        line = re.search(r"^DEFAULT_MODEL_METADATA=(.*)$", text, re.MULTILINE)
+        self.assertIsNotNone(line)
+        value = line.group(1)
+        # systemd removes the single quotes and keeps the double ones inside.
+        self.assertRegex(value, r"^'[^'\\]*'$")
+        return json.loads(value[1:-1])
+
+    def test_a_model_without_settings_gets_file_context_from_the_profile(self):
+        default = self.packaged_default()
+        self.assertEqual(default, {"capabilities": {"file_context": True}})
+        models = self.webui["utils.models"]
+        merge = next(
+            node
+            for node in ast.walk(ast.parse(Path(models.__file__).read_text()))
+            if isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "default_metadata"
+        )
+        listed = [
+            {"id": "no-settings"},
+            {"id": "workspace", "info": {"meta": {"capabilities": {"vision": True}}}},
+            {
+                "id": "tools-only",
+                "info": {"meta": {"capabilities": {"file_context": False}}},
+            },
+        ]
+        exec(  # noqa: S102 - executes one statement of the exact upstream source
+            compile(ast.Module(body=[merge], type_ignores=[]), models.__file__, "exec"),
+            {**vars(models), "default_metadata": default, "models": listed},
+        )
+        chat = {"session_id": "session", "params": {}}
+        enabled = self.tools.is_file_context_enabled
+        self.assertEqual(
+            [enabled(model, chat) for model in listed], [True, True, False]
+        )
+        # Without the default, upstream gives this model file tools instead.
+        self.assertIs(enabled({"id": "no-settings"}, chat), False)
+
+
+class PatchFileTests(unittest.TestCase):
+    def test_patch_is_bound_to_exact_source_and_covers_every_gated_file(self):
+        patch = RAG_PATCH.read_text(encoding="utf-8")
+        self.assertIn(
+            "Open WebUI commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5", patch
+        )
+        self.assertIn(
+            "Open WebUI 0.14.3 sdist SHA-256: "
+            "2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89",
+            patch,
+        )
+        self.assertEqual(
+            re.findall(r"^diff --git a/(\S+) b/\1$", patch, re.MULTILINE),
+            list(PATCHED_FILES),
+        )
 
     def test_patch_applies_to_retained_exact_open_webui_source_and_compiles(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            source_root = Path(temp_dir)
-            for relative in (
-                "backend/open_webui/retrieval/models/external.py",
-                "backend/open_webui/retrieval/utils.py",
-                "backend/open_webui/utils/middleware.py",
-                "backend/open_webui/tools/builtin.py",
-                "backend/open_webui/routers/retrieval.py",
-                "backend/open_webui/main.py",
-            ):
-                destination = source_root / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(self.upstream_source / relative, destination)
-
-            checked = subprocess.run(
-                ["git", "apply", "--check", str(RAG_PATCH)],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=False,
-            )
-            self.assertEqual(checked.returncode, 0, checked.stderr)
-            subprocess.run(
-                ["git", "apply", str(RAG_PATCH)],
-                cwd=source_root,
-                text=True,
-                capture_output=True,
-                timeout=20,
-                check=True,
-            )
-            shutil.copyfile(
-                RAG_GATE,
-                source_root / "backend" / "open_webui" / "retrieval" / "rag_gate.py",
-            )
+        temporary, source_root = materialize_exact_open_webui_source("0.14.3")
+        self.addCleanup(temporary.cleanup)
+        applied = subprocess.run(
+            ["patch", "--batch", "--fuzz=0", "-Np1", "-i", str(RAG_PATCH)],
+            cwd=source_root,
+            text=True,
+            capture_output=True,
+            timeout=20,
+            check=False,
+        )
+        self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
+        shutil.copyfile(
+            RAG_GATE, source_root / "backend/open_webui/retrieval/rag_gate.py"
+        )
+        with tempfile.TemporaryDirectory() as bytecode:
             compiled = subprocess.run(
                 [sys.executable, "-m", "compileall", "-q", "backend/open_webui"],
                 cwd=source_root,
@@ -2188,12 +2537,9 @@ class OpenWebUIHouseholdRAGGateTests(unittest.TestCase):
                 capture_output=True,
                 timeout=60,
                 check=False,
-                env={
-                    **os.environ,
-                    "PYTHONPYCACHEPREFIX": str(source_root / "pycache"),
-                },
+                env={**os.environ, "PYTHONPYCACHEPREFIX": bytecode},
             )
-            self.assertEqual(compiled.returncode, 0, compiled.stderr or compiled.stdout)
+        self.assertEqual(compiled.returncode, 0, compiled.stderr or compiled.stdout)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ CRITICAL_FILES = (
     "usr/share/licenses/open-webui/LICENSE",
     "usr/share/licenses/open-webui/LICENSE_HISTORY",
     "usr/share/licenses/open-webui/LICENSE_NOTICE",
+    "usr/share/open-webui/cl100k_base.tiktoken",
 )
 PYTHON_HELPERS = (
     "usr/lib/open-webui/open-webui-commission-admin",
@@ -431,7 +432,7 @@ def inspect_archive(path: Path) -> dict[str, object]:
                         helper_first_lines[name] = first_line
                     elif member.mode & 0o111 and (
                         re.match(rb"#!.*python", first_line)
-                        # Only shared libraries keep the bit in the private site.
+                        # In the private site, only files named *.so or *.so.* may keep it.
                         or (
                             name.startswith(site_prefix)
                             and not re.search(r"\.so(\.[^/]*)?$", name)
