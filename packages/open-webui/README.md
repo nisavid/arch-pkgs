@@ -4,8 +4,8 @@ Disposable Arch package candidate for Open WebUI 0.14.3-1 and the fresh househol
 native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the sources,
-the private lock, the offline closures, and patches 0001–0005. Patches 0006–0012
-still target 0.11.4, so `prepare()` stops at 0006 until they are redone.
+the private lock, the offline closures, and patches 0001–0005 and 0013. Patches
+0006–0012 still target 0.11.4, so `prepare()` stops at 0006 until they are redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -747,6 +747,9 @@ points per request.
   - Select fixed releases of ten private distributions instead of the
     versions in upstream's `uv.lock`, each for a published advisory
     ([Private Python closure](#private-python-closure)).
+  - Select newer releases of five frontend packages instead of the versions in
+    upstream's `package-lock.json`, each for a published advisory
+    ([Frontend package versions](#frontend-package-versions)).
   - Freeze the frontend build, Unix-socket-only service, external-reranker
     failure boundary, automatic credential delivery, and forward-only session
     epoch as package-owned source and service assets.
@@ -853,13 +856,39 @@ every selected distribution, and runs the package-local structural verifier
 before replacing the lock. Update the constraint/provider manifests and the
 bound constants deliberately when changing the release or provider boundary.
 
+### Frontend package versions
+
+Five frontend packages deliberately diverge from upstream's `package-lock.json`,
+each for a published advisory. `0013-select-frontend-releases.patch` changes only
+the npm manifest and lock:
+
+| Package | Upstream | Selected | Advisories, with the version that fixes each |
+| --- | --- | --- | --- |
+| `dompurify` | 3.4.17 | 3.5.0 | GHSA-qm7q-q8h9-jg8q (3.4.18) and GHSA-hrxw-jjj6-2g2j (3.5.0) |
+| `es-toolkit` | 1.47.0 | 1.53.1 | GHSA-mc5p-3gj7-h877 (1.53.1) |
+| `katex` | 0.16.47 | 0.18.2 | GHSA-238p-pmpm-9mq7 (0.18.2) |
+| `mammoth` | 1.12.0 | 1.12.3 | GHSA-fp33-4hh4-xjj5 (1.12.3) |
+| `xlsx` | 0.18.5 | 0.20.3 | GHSA-4r6h-8v6p-xvw6 (0.19.3) and GHSA-5pgg-2g8v-p4x9 (0.20.2) |
+
+`katex` 0.18.2 is outside the range that `mermaid` declares, so an npm override
+gives `mermaid` the same copy. SheetJS publishes `xlsx` after 0.18.5 only on its
+own site, not on the npm registry. OSV lists no fixed version for the two `xlsx`
+advisories, so a scanner may still name 0.20.3; the versions in the table are
+SheetJS's. `xlsx` 0.20.3 has no dependencies, so `adler-32`, `cfb`, `codepage`,
+`frac`, `ssf`, `wmf`, and `word`, which only 0.18.5 needed, leave the lock.
+
+A release refresh must revisit the patch. It stops applying when upstream changes
+one of these lock records.
+
 ### Offline dependency closures
 
 The recipe binds two versioned release assets as `noextract` sources:
 
-- `open-webui-npm-offline-closure-0.14.3.tar.zst` contains the 1,275 unique
-  registry tarballs required by the exact release lock. The tracked manifest
-  binds all 1,319 lock records to their SHA-512 integrity values and archive
+- `open-webui-npm-offline-closure-0.14.3.tar.zst` contains the 1,268 unique
+  tarballs required by the release lock with `0013` applied. All come from the npm
+  registry except `xlsx`: `npm-offline-closure.py` accepts that one tarball by its
+  exact URL and SHA-512 integrity, and refuses every other source. The tracked
+  manifest binds all 1,312 lock records to their integrity values and archive
   members. `prepare()` verifies the archive and seeds an isolated npm cache;
   the frontend build then runs `npm ci --offline`.
 - `open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst` contains the
@@ -885,6 +914,7 @@ directories, compare two independent outputs byte-for-byte, and publish only
 the reviewed bytes at the recipe's versioned build-input release:
 
 ```bash
+patch --fuzz=0 -d open_webui-0.14.3 -Np1 -i "$PWD/0013-select-frontend-releases.patch"
 python npm-offline-closure.py materialize \
   --lock open_webui-0.14.3/package-lock.json \
   --manifest npm-offline-closure-manifest.json \
@@ -904,10 +934,10 @@ python python-offline-closure.py archive \
 The 0.14.3 archives were generated this way twice, in independent output
 directories with separate download caches, and both runs matched byte for
 byte. The recipe fetches the npm archive from its
-`open-webui-0.14.3-offline-closures-v1` build-input
-release. The Python archive has a release of its own, named after its lock:
-`open-webui-0.14.3-python-closure-` plus the first 8 hex characters of
-`open-webui-private-requirements.lock`'s sha256. A new lock gets a new
+`open-webui-0.14.3-offline-closures-v2` build-input release; `-v1` holds the
+archive for upstream's unchanged lock. The Python archive has a release of its
+own, named after its lock: `open-webui-0.14.3-python-closure-` plus the first 8
+hex characters of `open-webui-private-requirements.lock`'s sha256. A new lock gets a new
 release, and an unchanged closure is never republished. If the closure's
 bytes ever change for the same lock, for example after a tooling or format
 change, publish them under a new release with a `-2` suffix rather than

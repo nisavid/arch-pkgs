@@ -23,6 +23,13 @@ from compression import zstd
 
 FORMAT_VERSION = 1
 CHUNK_SIZE = 1024 * 1024
+# The one tarball that does not come from the npm registry. SheetJS publishes xlsx
+# after 0.18.5 only on its own site. The URL and integrity are allowed as a pair:
+# not the host, and not the URL with other content.
+XLSX_TARBALL = (
+    "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+    "sha512-oLDq3jw7AcLqKWH2AhCpVTZl8mf6X2YReP+Neh0SJUzV/BdZYjth94tG5toiMB1PPrYtxOCfaoUCkvtuH+3AJA==",
+)
 
 
 class ClosureError(RuntimeError):
@@ -71,9 +78,11 @@ def sha512_from_integrity(integrity: object) -> tuple[str, bytes]:
     return digest.hex(), digest
 
 
-def validate_source_url(url: object, allow_file_urls: bool) -> str:
+def validate_source_url(url: object, integrity: object, allow_file_urls: bool) -> str:
     if not isinstance(url, str):
         raise ClosureError("every npm package record must have a resolved URL")
+    if (url, integrity) == XLSX_TARBALL:
+        return url
     parsed = urllib.parse.urlsplit(url)
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ClosureError(f"npm source URL contains forbidden authority data: {url}")
@@ -115,8 +124,8 @@ def derive_plan(lock_path: Path, allow_file_urls: bool) -> dict[str, object]:
             continue
         if not isinstance(lock_path_name, str) or not isinstance(record, dict):
             raise ClosureError("each npm package record must be an object")
-        url = validate_source_url(record.get("resolved"), allow_file_urls)
         integrity = record.get("integrity")
+        url = validate_source_url(record.get("resolved"), integrity, allow_file_urls)
         digest_hex, _ = sha512_from_integrity(integrity)
         assert isinstance(integrity, str)
         previous_url = by_integrity.setdefault(integrity, url)
@@ -205,7 +214,9 @@ def download_entry(entry: dict[str, object], cache: Path, allow_file_urls: bool)
     temporary: Path | None = None
     try:
         with urllib.request.urlopen(request, timeout=120) as response:
-            validate_source_url(response.geturl(), allow_file_urls)
+            validate_source_url(
+                response.geturl(), entry["integrity"], allow_file_urls
+            )
             digest = hashlib.sha512()
             size = 0
             with tempfile.NamedTemporaryFile(

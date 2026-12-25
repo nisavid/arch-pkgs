@@ -283,7 +283,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertIn("open-webui-private-requirements.lock", recipe)
         self.assertIn('python "${srcdir}/verify-open-webui-private-lock.py"', recipe)
         self.assertNotIn("'SKIP'", recipe)
-        self.assertEqual(recipe.count("patch --fuzz=0"), 12)
+        self.assertEqual(recipe.count("patch --fuzz=0"), 13)
         for provenance_asset in (
             "open-webui-private-constraints.txt",
             "open-webui-system-providers.txt",
@@ -301,6 +301,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             "0010-isolate-explicit-redis-trust.patch",
             "0011-require-admin-bootstrap.patch",
             "0012-bind-url-collections-to-owner.patch",
+            "0013-select-frontend-releases.patch",
             "open-webui-service-tls.py",
             "open-webui-rag-gate.py",
             "open-webui-session-epoch-ledger.py",
@@ -387,7 +388,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
 
         self.assertIn("pkgrel=1", recipe)
         self.assertIn(
-            "_npm_closure_release=open-webui-0.14.3-offline-closures-v1", recipe
+            "_npm_closure_release=open-webui-0.14.3-offline-closures-v2", recipe
         )
         lock_digest = hashlib.sha256(
             (OPEN_WEBUI / "open-webui-private-requirements.lock").read_bytes()
@@ -410,7 +411,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         for asset, digest in (
             (
                 "open-webui-npm-offline-closure-0.14.3.tar.zst",
-                "af2c8817cb435930f4d90282b4bd788612c9ebca4c6af3b9e5613f287a4173cb",
+                "ab2a6a4f0460ce7e638b6f8e224bc794ebce16a0d61d39d8743f189f144e5ad4",
             ),
             (
                 "open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst",
@@ -429,6 +430,11 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertIn('npm-offline-closure.py" seed', recipe)
         self.assertIn('python-offline-closure.py" verify-archive', recipe)
         self.assertIn("NPM_CONFIG_OFFLINE=true", recipe)
+        self.assertIn("NPM_CONFIG_ALLOW_REMOTE=root", recipe)
+        self.assertLess(
+            recipe.index('-i "${srcdir}/0013-select-frontend-releases.patch"'),
+            recipe.index('npm-offline-closure.py" seed'),
+        )
         self.assertIn("npm, 'ci', '--offline'", frontend_patch)
         for argument in (
             "--offline",

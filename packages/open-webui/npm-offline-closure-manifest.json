@@ -1,14 +1,24 @@
 {
   "archive_root": "open-webui-npm-offline-closure-0.14.3",
   "format": 1,
-  "lockfile_sha256": "7a8b7a112178e4a7e4840b08db17762b6b8a60b11be4ee56da16cfc460a9478b",
+  "lockfile_sha256": "bfcb8b1a14260e7c28cce3c9186dcc589aedfaf26460cef026e7b85ff755dce0",
   "lockfile_version": 3,
-  "package_record_count": 1319,
+  "package_record_count": 1312,
   "project": {
     "name": "open-webui",
     "version": "0.14.3"
   },
   "tarballs": [
+    {
+      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/a0/b0/eade3c3b01c2ea2961f60210a9553665f267fa5f661178ff8d7a1d12254cd5fc1759623b61f78b46e6da22301d4f3eb62dc4e09f6a850292fb6e1fedc024.tgz",
+      "integrity": "sha512-oLDq3jw7AcLqKWH2AhCpVTZl8mf6X2YReP+Neh0SJUzV/BdZYjth94tG5toiMB1PPrYtxOCfaoUCkvtuH+3AJA==",
+      "lock_paths": [
+        "node_modules/xlsx"
+      ],
+      "sha512": "a0b0eade3c3b01c2ea2961f60210a9553665f267fa5f661178ff8d7a1d12254cd5fc1759623b61f78b46e6da22301d4f3eb62dc4e09f6a850292fb6e1fedc024",
+      "size": 2409319,
+      "url": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+    },
     {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/52/b7/00041fb86d4ac5001c1b96e4c8044ad7c2f6ec53f57b4d959f99b8097db930881bb3892f60c5d383532ba279c7dd190f398e094c5ba8ee4b7fb3e53b0a2f.tgz",
       "integrity": "sha512-UrcABB+4bUrFABwbluTIBErXwvbsU/V7TZWfmbgJfbkwiBuziS9gxdODUyuiecfdGQ85jglMW6juS3+z5TsKLw==",
@@ -4281,16 +4291,6 @@
       "url": "https://registry.npmjs.org/acorn/-/acorn-8.19.0.tgz"
     },
     {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/ca/76/78c3f9d452fe6baec47c5141a87b5542f61663e95e6153d430d4794c0c9184270e52ed37d312b5938cccace8ceefaf461670faacdea02be2cb349c37cff8.tgz",
-      "integrity": "sha512-ynZ4w/nUUv5rrsR8UUGoe1VC9hZj6V5hU9Qw1HlMDJGEJw5S7TfTErWTjMys6M7vr0YWcPqs3qAr4ss0nDfP+A==",
-      "lock_paths": [
-        "node_modules/adler-32"
-      ],
-      "sha512": "ca7678c3f9d452fe6baec47c5141a87b5542f61663e95e6153d430d4794c0c9184270e52ed37d312b5938cccace8ceefaf461670faacdea02be2cb349c37cff8",
-      "size": 7763,
-      "url": "https://registry.npmjs.org/adler-32/-/adler-32-1.3.1.tgz"
-    },
-    {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/e0/8e/d3774d6ab96fd1a6871f35ac85745564d6a4aea21d04ec9adb449d7a9c7d351e128543cf0836af5277e9ddef6cea4724a5afd0660c0f3194427abc932b60.tgz",
       "integrity": "sha512-4I7Td01quW/RpocfNayFdFVk1qSuoh0E7JrbRJ16nH01HhKFQ88INq9Sd+nd72zqRySlr9BmDA8xlEJ6vJMrYA==",
       "lock_paths": [
@@ -4927,16 +4927,6 @@
       "url": "https://registry.npmjs.org/ccount/-/ccount-2.0.1.tgz"
     },
     {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/29/f7/5466c48ec35f7f39b1166acbc13ff01ce2b799bc019ab9986ce92fe0a8d857848edc2b0be51fbba58fe74e1189dc6b86e6e121a8f02d5b4c042f9d38e040.tgz",
-      "integrity": "sha512-KfdUZsSOw19/ObEWasvBP/Ac4reZvAGauZhs6S/gqNhXhI7cKwvlH7ulj+dOEYnca4bm4SGo8C1bTAQvnTjgQA==",
-      "lock_paths": [
-        "node_modules/cfb"
-      ],
-      "sha512": "29f75466c48ec35f7f39b1166acbc13ff01ce2b799bc019ab9986ce92fe0a8d857848edc2b0be51fbba58fe74e1189dc6b86e6e121a8f02d5b4c042f9d38e040",
-      "size": 109812,
-      "url": "https://registry.npmjs.org/cfb/-/cfb-1.2.2.tgz"
-    },
-    {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/44/84/c605f8a32e405d759be79fc8ddaa84f2a71bea6ce2d8424186c57cde163547bee75a3f0d073450fdc7ddbcfde53061677674f0ae815aaca4600b4d96502b.tgz",
       "integrity": "sha512-RITGBfijLkBddZvnn8jdqoTypxvqbOLYQkGGxXzeFjVHvudaPw0HNFD9x928/eUwYWd2dPCugVqspGALTZZQKw==",
       "lock_paths": [
@@ -5185,16 +5175,6 @@
       "sha512": "561c9d1e8b4d5b9c355062b4423f7a0704a4fd9a9ba7d59b9f22b65bf79532fe10c85e3520d446a6352114963bfee0cdbae752737ddafcf2abe220ea45dbaf1f",
       "size": 4454,
       "url": "https://registry.npmjs.org/codemirror/-/codemirror-6.0.2.tgz"
-    },
-    {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/de/0e/8d5133ddfd8b6eb86ae132738c46315cf8b270fdb9cca77fb4aff59ccf721752e0a8b0a449bcca619b9f90f9bbd354670926e46f54bb986daf96a2368568.tgz",
-      "integrity": "sha512-3g6NUTPd/YtuuGrhMnOMRjFc+LJw/bnMp3+0r/Wcz3IXUuCosKRJvMphm5+Q+bvTVGcJJuRvVLuYba+WojaFaA==",
-      "lock_paths": [
-        "node_modules/codepage"
-      ],
-      "sha512": "de0e8d5133ddfd8b6eb86ae132738c46315cf8b270fdb9cca77fb4aff59ccf721752e0a8b0a449bcca619b9f90f9bbd354670926e46f54bb986daf96a2368568",
-      "size": 1892338,
-      "url": "https://registry.npmjs.org/codepage/-/codepage-1.15.0.tgz"
     },
     {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/53/1c/f704c4d622c9737968ee4278b3196560d23ea485bbc7510f3ee4174ced6b89126e002d7c2adf096e62807eb85ebcb8f073fe850e7899d85112b27e37b194.tgz",
@@ -6178,14 +6158,14 @@
       "url": "https://registry.npmjs.org/domhandler/-/domhandler-5.0.3.tgz"
     },
     {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/07/fa/52958547439f24a88483ff20e3b89d727f3237e26d60178940a1dd9bc1246188de0ae429771fc01fee1a81d8f9932fdd75b5d12e7679d79f9167851a33d3.tgz",
-      "integrity": "sha512-B/pSlYVHQ58kqISD/yDjuJ1yfzI34m1gF4lAod2bwSRhiN4K5Cl3H8Af7hqB2PmTL911tdEudnnXn5FnhRoz0w==",
+      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/2d/80/b466413c3f5578d89b11613c0c7667bfd844fc4a939ce4003678e1633ff21a76f45dd9fc224f84d5cf9be47f2d17531d76692d946919139df54f34ebfdbf.tgz",
+      "integrity": "sha512-LYC0ZkE8P1V42JsRYTwMdme/2ET8SpOc5AA2eOFjP/IadvRd2fwiT4TVz5vkfy0XUx12aS2UaRkTnfVPNOv9vw==",
       "lock_paths": [
         "node_modules/dompurify"
       ],
-      "sha512": "07fa52958547439f24a88483ff20e3b89d727f3237e26d60178940a1dd9bc1246188de0ae429771fc01fee1a81d8f9932fdd75b5d12e7679d79f9167851a33d3",
-      "size": 335573,
-      "url": "https://registry.npmjs.org/dompurify/-/dompurify-3.4.17.tgz"
+      "sha512": "2d80b466413c3f5578d89b11613c0c7667bfd844fc4a939ce4003678e1633ff21a76f45dd9fc224f84d5cf9be47f2d17531d76692d946919139df54f34ebfdbf",
+      "size": 337941,
+      "url": "https://registry.npmjs.org/dompurify/-/dompurify-3.5.0.tgz"
     },
     {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/ea/46/4ac946a3943baa9472955f5c3b832b258fd30f217cc8162cffac6bb7e6e0b5c0c8be90c850c06865e25b7dba70bd55bf4836763d677fd9037f8584048b6b.tgz",
@@ -6419,14 +6399,14 @@
       "url": "https://registry.npmjs.org/es-set-tostringtag/-/es-set-tostringtag-2.1.0.tgz"
     },
     {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/9f/51/aea03d1611064c064e6db6da194aac20c8bc74d68a9ae57b019821f03f235ed52f633c1126b51da94a0a76909b96137722159eb2447998e293380b738e93.tgz",
-      "integrity": "sha512-n1GuoD0WEQZMBk5tttoZSqwgyLx01oqa5XsBmCHwPyNe1S9jPBEmtR2pSgp2kJuWE3ciFZ6yRHmY4pM4C3OOkw==",
+      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/56/13/1ce885e67b1bbc89815f2f669a030c3a22f25374796a04baee2e8114b37dd80f821c3f90dd65c2cec9b32c32698bb22cb573c3ec88bb2b3340dd22eb9150.tgz",
+      "integrity": "sha512-VhMc6IXmexu8iYFfL2aaAww6IvJTdHlqBLruLoEUs33YD4IcP5DdZcLOybMsMmmLsiy1c8PsiLsrM0DdIuuRUA==",
       "lock_paths": [
         "node_modules/es-toolkit"
       ],
-      "sha512": "9f51aea03d1611064c064e6db6da194aac20c8bc74d68a9ae57b019821f03f235ed52f633c1126b51da94a0a76909b96137722159eb2447998e293380b738e93",
-      "size": 426808,
-      "url": "https://registry.npmjs.org/es-toolkit/-/es-toolkit-1.47.0.tgz"
+      "sha512": "56131ce885e67b1bbc89815f2f669a030c3a22f25374796a04baee2e8114b37dd80f821c3f90dd65c2cec9b32c32698bb22cb573c3ec88bb2b3340dd22eb9150",
+      "size": 545252,
+      "url": "https://registry.npmjs.org/es-toolkit/-/es-toolkit-1.53.1.tgz"
     },
     {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/52/6f/fe17132bf422125a1d1b8b966fd22383fb8705879a8b7a4b35aa1028a4a540270dddae029b2b24a2929ef01a10cbd073de6a36b43f950b66bc4b92789456.tgz",
@@ -6998,16 +6978,6 @@
       "sha512": "bca6ad021e129557e06eff98b66862463844309b18a6c1b5636acc42d47e49549bcadb120f5606cc321cac026674579cf3cbbff95a069b19e5fbcd202f5b5109",
       "size": 24198,
       "url": "https://registry.npmjs.org/form-data/-/form-data-4.0.6.tgz"
-    },
-    {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/c3/f5/c17e489b693977603a804b07c352a9276b8676a7d7054abd5a1c3b745a83131029d17c13afd9602b95920b96a8169667489402d71a933600e8449395b720.tgz",
-      "integrity": "sha512-w/XBfkibaTl3YDqASwfDUqkna4Z2p9cFSr1aHDt0WoMTECnRfBOv2WArlZILlqgWlmdIlALXGpM2AOhEk5W3IA==",
-      "lock_paths": [
-        "node_modules/frac"
-      ],
-      "sha512": "c3f5c17e489b693977603a804b07c352a9276b8676a7d7054abd5a1c3b745a83131029d17c13afd9602b95920b96a8169667489402d71a933600e8449395b720",
-      "size": 4627,
-      "url": "https://registry.npmjs.org/frac/-/frac-1.1.2.tgz"
     },
     {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/09/35/ddeab93f337fd42cd423f0506a0561d80556326d0dd53c1c34c462857b7b6e1fbcad4fa0029efce9210dd466d07ccaf50a0b67179f56bec7ee445502e8bc.tgz",
@@ -8205,14 +8175,14 @@
       "url": "https://registry.npmjs.org/jszip/-/jszip-3.10.1.tgz"
     },
     {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/11/ea/3c62cd5da14d73fb1f0066c3e942efa9fd0719048e4f78ea3b40641dcb6c769b4314fe161a8016c63a65f0af92956c47d5b96bfd2e99d059e7a1a20bab8e.tgz",
-      "integrity": "sha512-Eeo8Ys1doU1z+x8AZsPpQu+p/QcZBI5PeOo7QGQdy2x2m0MU/hYagBbGOmXwr5KVbEfVuWv9LpnQWeehogurjg==",
+      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/de/c9/ef7b8cb44974cc7aab8b8a6d453223ef2c6125c926a6d1b94de7141906a118de5389cf54e7b9a6a2ba09c1641a87ce54801a615360becc09090e46e2ca08.tgz",
+      "integrity": "sha512-3snve4y0SXTMequLim1FMiPvLGElySam0blN5xQZBqEY3lOJz1TnuaaiugnBZBqHzlSAGmFTYL7MCQkORuLKCA==",
       "lock_paths": [
         "node_modules/katex"
       ],
-      "sha512": "11ea3c62cd5da14d73fb1f0066c3e942efa9fd0719048e4f78ea3b40641dcb6c769b4314fe161a8016c63a65f0af92956c47d5b96bfd2e99d059e7a1a20bab8e",
-      "size": 1495784,
-      "url": "https://registry.npmjs.org/katex/-/katex-0.16.47.tgz"
+      "sha512": "dec9ef7b8cb44974cc7aab8b8a6d453223ef2c6125c926a6d1b94de7141906a118de5389cf54e7b9a6a2ba09c1641a87ce54801a615360becc09090e46e2ca08",
+      "size": 1496685,
+      "url": "https://registry.npmjs.org/katex/-/katex-0.18.2.tgz"
     },
     {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/a3/15/4790747f1097f608d5e75b144b5ba9a0ec9c82094706d03b441a62f672d528d4f3538a7d4f52297eafffb8af93295600bf7e7d648ecc7b9a34ae8caa88a7.tgz",
@@ -8685,14 +8655,14 @@
       "url": "https://registry.npmjs.org/magic-string/-/magic-string-0.30.21.tgz"
     },
     {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/73/09/cad5121c45d0cc8b61d1c76117198971a88121d0ea376cb868ae09ec5498b65246d7d7e8cac6e04d47d3c2e7e25a5fb124989c453e6a3a9a32e9a92848db.tgz",
-      "integrity": "sha512-cwnK1RIcRdDMi2HRx2EXGYlxqIEh0Oo3bLhorgnsVJi2UkbX1+jKxuBNR9PC5+JaX7EkmJxFPmo6mjLpqShI2w==",
+      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/92/4b/f632b4859377ffc37b8bb33e051bff752dd5a9da3faa9a9ec08c6dafef0db1817e580f189a165696a2ead7ad7b72511eb7df9fbd82ec8894f0678472ef2b.tgz",
+      "integrity": "sha512-kkv2MrSFk3f/w3uLsz4FG/91LdWp2j+qmp7AjG2v7w2xgX5YDxiaFlaWourXrXtyUR6335+9guyIlPBnhHLvKw==",
       "lock_paths": [
         "node_modules/mammoth"
       ],
-      "sha512": "7309cad5121c45d0cc8b61d1c76117198971a88121d0ea376cb868ae09ec5498b65246d7d7e8cac6e04d47d3c2e7e25a5fb124989c453e6a3a9a32e9a92848db",
-      "size": 509279,
-      "url": "https://registry.npmjs.org/mammoth/-/mammoth-1.12.0.tgz"
+      "sha512": "924bf632b4859377ffc37b8bb33e051bff752dd5a9da3faa9a9ec08c6dafef0db1817e580f189a165696a2ead7ad7b72511eb7df9fbd82ec8894f0678472ef2b",
+      "size": 510825,
+      "url": "https://registry.npmjs.org/mammoth/-/mammoth-1.12.3.tgz"
     },
     {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/2f/ff/ed0c09234e324253aa4151205382cdca83822755a66e519a20fdbe95d7650a85c0d0ed2efcf3bee26db09a9d1131c0fb983f50990fb19dd9dc52cb519746.tgz",
@@ -11007,16 +10977,6 @@
       "url": "https://registry.npmjs.org/sql.js/-/sql.js-1.14.1.tgz"
     },
     {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/fa/27/5b9885e86044f8ee11fe77b75f9b67a974e3140e3a9c078eb8f2c4d9fadd89c28c8114bfe29ec2df07fada72b0e6b0a077762c2c0c0ebdea964c89e002e6.tgz",
-      "integrity": "sha512-+idbmIXoYET47hH+d7dfm2epdOMUDjqcB4648sTZ+t2JwoyBFL/insLfB/racrDmsKB3diwsDA696pZMieAC5g==",
-      "lock_paths": [
-        "node_modules/ssf"
-      ],
-      "sha512": "fa275b9885e86044f8ee11fe77b75f9b67a974e3140e3a9c078eb8f2c4d9fadd89c28c8114bfe29ec2df07fada72b0e6b0a077762c2c0c0ebdea964c89e002e6",
-      "size": 27805,
-      "url": "https://registry.npmjs.org/ssf/-/ssf-0.11.2.tgz"
-    },
-    {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/da/9d/8a2594d2a90fc8dfe1d7e3612960e6b69777fc12bbfc3162accb623db9fe3003bc852245d17df61db31f3acbacf8bc7b55f2eee0fa93e5afcff8a2e031b1.tgz",
       "integrity": "sha512-2p2KJZTSqQ/I3+HX42EpYOa2l3f8Erv8MWKsy2I9uf4wA7yFIkXRffYdsx86y6z4vHtV8u7g+pPlr8/4ouAxsQ==",
       "lock_paths": [
@@ -12523,16 +12483,6 @@
       "url": "https://registry.npmjs.org/why-is-node-running/-/why-is-node-running-2.3.0.tgz"
     },
     {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/fe/9f/4aedb121d038fa59b5e0e091b4c6f2d098869dae77abd5b8b8e553094df9db547b1cef221a8d9ca84a82bad3f76d541b35d859ba5a4508e7fdd6015b0d33.tgz",
-      "integrity": "sha512-/p9K7bEh0Dj6WbXg4JG0xvLQmIadrner1bi45VMJTfnbVHsc7yIajZyoSoK60/dtVBs12Fm6WkUI5/3WAVsNMw==",
-      "lock_paths": [
-        "node_modules/wmf"
-      ],
-      "sha512": "fe9f4aedb121d038fa59b5e0e091b4c6f2d098869dae77abd5b8b8e553094df9db547b1cef221a8d9ca84a82bad3f76d541b35d859ba5a4508e7fdd6015b0d33",
-      "size": 71391,
-      "url": "https://registry.npmjs.org/wmf/-/wmf-1.0.2.tgz"
-    },
-    {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/04/dd/b607979a30c23d50cb63ac677983978260fa423c3532d052576d8b1a4f9cd8c6314e7244b9dd2403137a56915a16a475d56f706b61c10de13c1ae7907970.tgz",
       "integrity": "sha512-BN22B5eaMMI9UMtjrGd5g5eCYPpCPDUy0FJXbYsaT5zYxjFOckS53SQDE3pWkVoWpHXVb3BrYcEN4Twa55B5cA==",
       "lock_paths": [
@@ -12541,16 +12491,6 @@
       "sha512": "04ddb607979a30c23d50cb63ac677983978260fa423c3532d052576d8b1a4f9cd8c6314e7244b9dd2403137a56915a16a475d56f706b61c10de13c1ae7907970",
       "size": 4409,
       "url": "https://registry.npmjs.org/word-wrap/-/word-wrap-1.2.5.tgz"
-    },
-    {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/38/42/de63443ad4e5e97547d3a7ea30780fefb4b560e550ce5e1fb785edcf3732c61bfcb4a32952382d714558f4fa5e2f437b63fdb0751d51efd6871791071e14.tgz",
-      "integrity": "sha512-OELeY0Q61OXpdUfTp+oweA/vtLVg5VDOXh+3he3PNzLGG/y0oylSOC1xRVj0+l4vQ3tj/bB1HVHv1ocXkQceFA==",
-      "lock_paths": [
-        "node_modules/word"
-      ],
-      "sha512": "3842de63443ad4e5e97547d3a7ea30780fefb4b560e550ce5e1fb785edcf3732c61bfcb4a32952382d714558f4fa5e2f437b63fdb0751d51efd6871791071e14",
-      "size": 5495,
-      "url": "https://registry.npmjs.org/word/-/word-0.3.0.tgz"
     },
     {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/af/a9/4f7011b1657948732984bbb227c43321756d0a0f1a4b82814b720b9ab3109a27f48e219c0835ab4af4a63fb5ff99ae5cb038a5345038f70135d405fc495c.tgz",
@@ -12612,16 +12552,6 @@
       "sha512": "56ca76f1bec345c8a6150bebaaed967a4df3d626310c25aa1d807c42c9e4fd2e117da090ccf18fc8136e563255ddc77a5222ad52da7ab0d33bee05afcdc087fa",
       "size": 34987,
       "url": "https://registry.npmjs.org/ws/-/ws-8.21.0.tgz"
-    },
-    {
-      "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/76/68/372c28c13c7667429e7f17ffa79d36be9a23c9c545c1eafb64e3662304129ac8335a8311847887560299183ce7f7677a66de4eb62a78f3a7b94c79312d15.tgz",
-      "integrity": "sha512-dmg3LCjBPHZnQp5/F/+nnTa+miPJxUXB6vtk42YjBBKayDNagxGEeIdWApkYPOf3Z3pm3k62Knjzp7lMeTEtFQ==",
-      "lock_paths": [
-        "node_modules/xlsx"
-      ],
-      "sha512": "7668372c28c13c7667429e7f17ffa79d36be9a23c9c545c1eafb64e3662304129ac8335a8311847887560299183ce7f7677a66de4eb62a78f3a7b94c79312d15",
-      "size": 2441660,
-      "url": "https://registry.npmjs.org/xlsx/-/xlsx-0.18.5.tgz"
     },
     {
       "archive_path": "open-webui-npm-offline-closure-0.14.3/tarballs/sha512/3b/2c/eb7052cbfe76fa7cc1876e2443b8fba9f658c1c9cb1d0b2a70bb28390001efc96cc67c2849a425cc1bcf0019320c161199f5171c14dd5eea5860de19302a.tgz",
@@ -12804,5 +12734,5 @@
       "url": "https://registry.npmjs.org/zwitch/-/zwitch-2.0.4.tgz"
     }
   ],
-  "unique_tarball_count": 1275
+  "unique_tarball_count": 1268
 }
