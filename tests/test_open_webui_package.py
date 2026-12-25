@@ -411,7 +411,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         for asset, digest in (
             (
                 "open-webui-npm-offline-closure-0.14.3.tar.zst",
-                "ab2a6a4f0460ce7e638b6f8e224bc794ebce16a0d61d39d8743f189f144e5ad4",
+                "165f4d50aeb6734cb2bf68ba9cd78df665b980484c655d7e93e961ade0f5e81d",
             ),
             (
                 "open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst",

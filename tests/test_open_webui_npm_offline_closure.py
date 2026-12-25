@@ -85,11 +85,11 @@ class OpenWebUINpmOfflineClosureTests(unittest.TestCase):
 
         self.assertEqual(
             hashlib.sha256(manifest_bytes).hexdigest(),
-            "669fbbe22f4093fff1ef264aee81d83a0578400ef44f22367d20e7cf9e946db1",
+            "830df4e2d33fc7386a24328603c80d421060cd23834cf9ef8210fd81a5c2be74",
         )
         self.assertEqual(
             manifest["lockfile_sha256"],
-            "bfcb8b1a14260e7c28cce3c9186dcc589aedfaf26460cef026e7b85ff755dce0",
+            "3a65ae441ea63539b78ff34b3dfee21ad187760eca0e5f92b05343464b199e3d",
         )
         self.assertEqual(
             manifest["project"], {"name": "open-webui", "version": "0.14.3"}

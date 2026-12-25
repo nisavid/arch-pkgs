@@ -124,7 +124,7 @@
  			"license": "(MPL-2.0 OR Apache-2.0)",
  			"optionalDependencies": {
  				"@types/trusted-types": "^2.0.7"
-@@ -8251,9 +8220,9 @@
+@@ -8251,13 +8220,15 @@
  			}
  		},
  		"node_modules/es-toolkit": {
@@ -137,7 +137,14 @@
  			"license": "MIT",
  			"workspaces": [
  				"docs",
-@@ -9051,15 +9020,6 @@
+-				"benchmarks"
++				"benchmarks",
++				"tests/types",
++				"tests/browser-compat"
+ 			]
+ 		},
+ 		"node_modules/es6-error": {
+@@ -9051,15 +9022,6 @@
  				"node": ">= 6"
  			}
  		},
@@ -153,7 +160,7 @@
  		"node_modules/fs-extra": {
  			"version": "9.1.0",
  			"resolved": "https://registry.npmjs.org/fs-extra/-/fs-extra-9.1.0.tgz",
-@@ -10430,9 +10390,9 @@
+@@ -10430,9 +10392,9 @@
  			"license": "(MIT AND Zlib)"
  		},
  		"node_modules/katex": {
@@ -166,7 +173,7 @@
  			"funding": [
  				"https://opencollective.com/katex",
  				"https://github.com/sponsors/katex"
-@@ -11100,9 +11060,9 @@
+@@ -11100,9 +11062,9 @@
  			}
  		},
  		"node_modules/mammoth": {
@@ -179,7 +186,7 @@
  			"license": "BSD-2-Clause",
  			"dependencies": {
  				"@xmldom/xmldom": "^0.8.6",
-@@ -13989,18 +13949,6 @@
+@@ -13989,18 +13951,6 @@
  			"integrity": "sha512-gcj8zBWU5cFsi9WUP+4bFNXAyF1iRpA3LLyS/DP5xlrNzGmPIizUeBggKa8DbDwdqaKwUcTEnChtd2grWo/x/A==",
  			"license": "MIT"
  		},
@@ -198,7 +205,7 @@
  		"node_modules/sshpk": {
  			"version": "1.18.0",
  			"resolved": "https://registry.npmjs.org/sshpk/-/sshpk-1.18.0.tgz",
-@@ -16545,24 +16493,6 @@
+@@ -16545,24 +16495,6 @@
  				"node": ">=8"
  			}
  		},
@@ -223,7 +230,7 @@
  		"node_modules/word-wrap": {
  			"version": "1.2.5",
  			"resolved": "https://registry.npmjs.org/word-wrap/-/word-wrap-1.2.5.tgz",
-@@ -16638,19 +16568,10 @@
+@@ -16638,19 +16570,10 @@
  			}
  		},
  		"node_modules/xlsx": {
