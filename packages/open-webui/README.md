@@ -5,8 +5,8 @@ native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the
 sources, the private lock, the offline closures, and patches 0001–0006 and
-0013, and has added 0015. The next patch that `prepare()` applies, 0007, has
-not been redone.
+0013, and has added 0014 and 0015. The next patch that `prepare()` applies,
+0007, has not been redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -208,6 +208,9 @@ not replace the integrated acceptance and promotion gates above.
   Open WebUI reads all four from the environment at every start, not from its
   database. The unit's network limit applies to the service's own connections
   to tool servers and machines.
+- The packaged service does not support local machines. Use Tether, a machine
+  address, or SSH instead. `ENABLE_RUNTIMES=false` is set in the packaged
+  defaults.
 - Signup, API keys, server-side package installation, profile-image URL
   forwarding, code execution/interpreter, automations, update checks, and
   non-loopback IP egress are disabled by the packaged baseline. The household

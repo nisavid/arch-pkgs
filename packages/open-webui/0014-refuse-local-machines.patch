@@ -1,0 +1,174 @@
+# Refuse local machines in the packaged service.
+# Open WebUI commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
+# Open WebUI 0.14.3 sdist SHA-256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89
+# The packaged service does not support local machines. Use Tether, a machine address, or SSH instead.
+# Rule: LocalHost refuses in __aenter__ and start with that message, managed.provision refuses local machines with that message, GET/POST /api/v1/machines/local, POST /api/v1/machines/ssh for a stored local machine ID, and the managed upgrade and install routes refuse local machines with that message, and POST /api/v1/runtimes/ refuses requests without SSH details with that message.
+# Unchanged: Tether, machines reached by address, SSH machines, and stored local entries stay untouched; DELETE /api/v1/machines/managed/{id}?force=true removes a stored entry without running a script.
+# tests/test_open_webui_refuse_local_machines.py covers this behavior.
+
+diff --git a/backend/open_webui/routers/machines.py b/backend/open_webui/routers/machines.py
+index 12e5ce3..39c00be 100644
+--- a/backend/open_webui/routers/machines.py
++++ b/backend/open_webui/routers/machines.py
+@@ -177,6 +177,8 @@ async def install_key(form: InstallKeyForm, user=Depends(get_admin_user)):
+ @router.post('/ssh')
+ async def create_machine(request: Request, form: CreateForm, user=Depends(get_admin_user)):
+     try:
++        if any(c.get('id') == form.id and managed.kind(c) == 'local' for c in await managed.list_connections()):
++            raise MachineError(local_machines.LOCAL_MACHINES_UNSUPPORTED)
+         version = managed.requested_version(form.version)
+         managed.install_args(form.deps, form.packages)
+         start_dir = managed.clean_start_dir(form.start_dir) or None
+@@ -203,41 +205,14 @@ async def create_machine(request: Request, form: CreateForm, user=Depends(get_ad
+ 
+ @router.get('/local')
+ async def get_local_machine_defaults(user=Depends(get_admin_user)):
+-    """What adding this computer would do: where sessions start by default, and whether it is already added."""
+-    connections = await managed.list_connections()
+-    return {
+-        'start_dir': local_machines.default_start_dir(),
+-        'added': any(managed.kind(c) == 'local' for c in connections),
+-    }
++    """The packaged service does not support local machines. Use Tether, a machine address, or SSH instead."""
++    raise HTTPException(400, local_machines.LOCAL_MACHINES_UNSUPPORTED)
+ 
+ 
+ @router.post('/local')
+ async def create_local_machine(request: Request, form: LocalForm, user=Depends(get_admin_user)):
+-    """Install Open Terminal on the computer Open WebUI runs on. Experimental; single instance only."""
+-    connections = await managed.list_connections()
+-    if any(managed.kind(c) == 'local' for c in connections):
+-        raise HTTPException(409, 'A local machine is already added.')
+-    if any(c.get('id') == form.id for c in connections):
+-        raise HTTPException(409, 'A machine with this id already exists.')
+-    try:
+-        version = managed.requested_version(form.version)
+-        start_dir = managed.clean_start_dir(form.start_dir) or None
+-        flags = managed.clean_flags(form.flags)
+-    except MachineError as error:
+-        _ssh_fail(error)
+-    _ssh_start(
+-        managed.provision(
+-            request,
+-            form.id,
+-            user.id,
+-            name=form.name,
+-            is_local=True,
+-            version=version,
+-            start_dir=start_dir,
+-            flags=flags,
+-        )
+-    )
+-    return {'id': form.id, 'status': 'installing'}
++    """The packaged service does not support local machines. Use Tether, a machine address, or SSH instead."""
++    raise HTTPException(400, local_machines.LOCAL_MACHINES_UNSUPPORTED)
+ 
+ 
+ @router.post('/managed/{machine_id}/upgrade')
+@@ -246,7 +221,9 @@ async def upgrade_machine(
+ ):
+     """Install the machine's chosen Open Terminal version again ('latest' fetches the newest); also repairs."""
+     try:
+-        await managed.get_machine(machine_id)
++        machine = await managed.get_machine(machine_id)
++        if managed.kind(machine) == 'local':
++            raise MachineError(local_machines.LOCAL_MACHINES_UNSUPPORTED)
+         version = managed.requested_version(form.version) if form and form.version is not None else None
+         managed.install_args(form.deps if form else None, form.packages if form else None)
+     except MachineError as error:
+@@ -268,7 +245,9 @@ async def upgrade_machine(
+ async def install_machine_packages(request: Request, machine_id: str, form: InstallForm, user=Depends(get_admin_user)):
+     """Install system packages on the machine through `open-terminal install-deps`. Needs passwordless sudo."""
+     try:
+-        await managed.get_machine(machine_id)
++        machine = await managed.get_machine(machine_id)
++        if managed.kind(machine) == 'local':
++            raise MachineError(local_machines.LOCAL_MACHINES_UNSUPPORTED)
+         if not managed.install_args(form.deps, form.packages):
+             raise MachineError('Enter what to install.')
+     except MachineError as error:
+diff --git a/backend/open_webui/routers/runtimes.py b/backend/open_webui/routers/runtimes.py
+index 7599675..7d16ef1 100644
+--- a/backend/open_webui/routers/runtimes.py
++++ b/backend/open_webui/routers/runtimes.py
+@@ -7,6 +7,7 @@ from fastapi.responses import StreamingResponse
+ from open_webui.routers.machines import SSH_MACHINE_ID, Pinned
+ from open_webui.utils import runtimes
+ from open_webui.utils.auth import get_admin_user
++from open_webui.utils.machines import local as local_machines
+ from open_webui.utils.machines import managed
+ from open_webui.utils.machines.managed import describe
+ from pydantic import BaseModel, Field
+@@ -69,6 +70,8 @@ async def list_runtimes(user=Depends(get_admin_user)):
+ 
+ @router.post('/')
+ async def install(request: Request, form: InstallForm, user=Depends(get_admin_user)):
++    if not form.ssh:
++        raise HTTPException(400, local_machines.LOCAL_MACHINES_UNSUPPORTED)
+     if any(r.get('id') == form.id and r.get('status') != 'error' for r in await runtimes.list_runtimes()):
+         raise HTTPException(409, 'A runtime with this id already exists.')
+     runtime = {
+diff --git a/backend/open_webui/utils/machines/local.py b/backend/open_webui/utils/machines/local.py
+index b9d4b8b..384fe64 100644
+--- a/backend/open_webui/utils/machines/local.py
++++ b/backend/open_webui/utils/machines/local.py
+@@ -66,38 +66,22 @@ class _Process:
+                 os.killpg(self.proc.pid, signal.SIGKILL)
+ 
+ 
++LOCAL_MACHINES_UNSUPPORTED = (
++    'The packaged service does not support local machines. Use Tether, a machine address, or SSH instead.'
++)
++
++
+ class LocalHost:
+-    """Runs a machine's scripts on this computer (see managed.open_host)."""
++    """The packaged service does not support local machines. Use Tether, a machine address, or SSH instead."""
+ 
+     async def __aenter__(self):
+-        return self
++        raise MachineError(LOCAL_MACHINES_UNSUPPORTED)
+ 
+     async def __aexit__(self, *_):
+         pass
+ 
+     async def start(self, script: str) -> _Process:
+-        BASE.mkdir(parents=True, exist_ok=True)
+-        proc = await asyncio.create_subprocess_exec(
+-            sys.executable,
+-            '-I',
+-            '-S',
+-            '-c',
+-            # uvloop leaves inherited descriptors open: close the ones that are open (SC_OPEN_MAX can be
+-            # unlimited, far past what closerange takes), as subprocess does.
+-            "import os\nfor fd in [int(f) for f in os.listdir('/dev/fd') if int(f) > 2]:\n"
+-            '    try:\n        os.close(fd)\n    except OSError:\n        pass\n'
+-            "os.execlp('sh', 'sh', '-s')\n",
+-            stdin=asyncio.subprocess.PIPE,
+-            stdout=asyncio.subprocess.PIPE,
+-            stderr=asyncio.subprocess.STDOUT,
+-            env=ENV,
+-            # Its own session: Ctrl-C or a reload of Open WebUI leaves Open Terminal running.
+-            start_new_session=True,
+-        )
+-        proc.stdin.write(script.encode())  # stdin, not argv: the API key never shows up in `ps`
+-        await proc.stdin.drain()
+-        proc.stdin.close()
+-        return _Process(proc)
++        raise MachineError(LOCAL_MACHINES_UNSUPPORTED)
+ 
+     async def sh(self, script: str, *, timeout: float = 60) -> str:
+         proc = await self.start(script)
+diff --git a/backend/open_webui/utils/machines/managed.py b/backend/open_webui/utils/machines/managed.py
+index 135dfb9..9d53976 100644
+--- a/backend/open_webui/utils/machines/managed.py
++++ b/backend/open_webui/utils/machines/managed.py
+@@ -482,6 +482,8 @@ async def provision(
+         is_local = kind(existing) == 'local'
+     elif not is_local and not target:
+         raise MachineError('Unknown machine.')
++    if is_local:
++        raise MachineError(local.LOCAL_MACHINES_UNSUPPORTED)
+     current = state(existing) if existing else {}
+     source = current if existing else (target or {})
+     api_key = (existing or {}).get('key') or secrets.token_urlsafe(32)

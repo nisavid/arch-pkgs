@@ -117,6 +117,7 @@ PACKAGED_DEFAULT_KEYS = frozenset(
         "ENABLE_FORWARD_USER_INFO_HEADERS",
         "ENABLE_VERSION_UPDATE_CHECK",
         "OFFLINE_MODE",
+        "ENABLE_RUNTIMES",
         "ENABLE_PROFILE_IMAGE_URL_FORWARDING",
         "ENABLE_CODE_EXECUTION",
         "ENABLE_CODE_INTERPRETER",
@@ -283,10 +284,12 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertIn("open-webui-private-requirements.lock", recipe)
         self.assertIn('python "${srcdir}/verify-open-webui-private-lock.py"', recipe)
         self.assertNotIn("'SKIP'", recipe)
-        self.assertEqual(recipe.count("patch --fuzz=0"), 14)
+        self.assertEqual(recipe.count("patch --fuzz=0"), 15)
         self.assertIn(
             '-i "${srcdir}/0006-enforce-session-epoch.patch"\n'
-            '  patch --fuzz=0 -Np1 -i "${srcdir}/0015-copy-only-attached-files.patch"\n',
+            '  patch --fuzz=0 -Np1 -i "${srcdir}/0015-copy-only-attached-files.patch"\n'
+            '  patch --fuzz=0 -Np1 -i "${srcdir}/0014-refuse-local-machines.patch"\n'
+            '  patch --fuzz=0 -Np1 -i "${srcdir}/0007-keep-rag-credentials-external.patch"\n',
             recipe,
         )
         for provenance_asset in (
@@ -307,6 +310,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             "0011-require-admin-bootstrap.patch",
             "0012-bind-url-collections-to-owner.patch",
             "0013-select-frontend-releases.patch",
+            "0014-refuse-local-machines.patch",
             "0015-copy-only-attached-files.patch",
             "open-webui-service-tls.py",
             "open-webui-rag-gate.py",
@@ -331,6 +335,44 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertIn("LC_ALL=C sort -z", recipe)
         self.assertNotIn("rapidocr-onnxruntime", recipe)
         self.assertIn("'python-rapidocr'", recipe)
+
+    def test_local_sources_match_recipe_and_srcinfo_checksums(self):
+        generated = subprocess.run(
+            ["makepkg", "--printsrcinfo"],
+            cwd=OPEN_WEBUI,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        committed = read(OPEN_WEBUI / ".SRCINFO")
+
+        def source_digests(srcinfo: str) -> list[tuple[str, str]]:
+            listed: dict[str, list[str]] = {"source": [], "sha256sums": []}
+            for line in srcinfo.splitlines():
+                key, separator, value = line.strip().partition(" = ")
+                if separator and key in listed:
+                    listed[key].append(value)
+            self.assertEqual(len(listed["source"]), len(listed["sha256sums"]))
+            return list(zip(listed["source"], listed["sha256sums"]))
+
+        generated_sources = source_digests(generated)
+        committed_sources = source_digests(committed)
+        self.assertEqual(committed_sources, generated_sources)
+
+        local_sources = [
+            (entry, digest)
+            for entry, digest in generated_sources
+            if "://" not in entry
+        ]
+        local_names = {entry for entry, _ in local_sources}
+        self.assertIn("open-webui.env", local_names)
+        self.assertIn("0014-refuse-local-machines.patch", local_names)
+        for entry, expected in local_sources:
+            with self.subTest(source=entry):
+                path = OPEN_WEBUI / entry
+                self.assertTrue(path.is_file(), entry)
+                actual = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.assertEqual(expected, actual)
 
     def test_augmented_native_qdrant_lock_is_complete_and_hashed(self):
         lock_path = OPEN_WEBUI / "open-webui-private-requirements.lock"
@@ -1154,6 +1196,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             ("ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS", "false"),
             ("ENABLE_VERSION_UPDATE_CHECK", "false"),
             ("OFFLINE_MODE", "true"),
+            ("ENABLE_RUNTIMES", "false"),
             ("ENABLE_API_KEYS", "false"),
             ("UVICORN_WORKERS", "1"),
             ("ENABLE_PROFILE_IMAGE_URL_FORWARDING", "false"),

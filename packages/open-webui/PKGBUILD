@@ -80,6 +80,7 @@ source=(
   '0011-require-admin-bootstrap.patch'
   '0012-bind-url-collections-to-owner.patch'
   '0013-select-frontend-releases.patch'
+  '0014-refuse-local-machines.patch'
   '0015-copy-only-attached-files.patch'
   'open-webui-service-tls.py'
   'open-webui-sitecustomize.py'
@@ -126,6 +127,7 @@ sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
             '31f69066527e31df336e1e37a19e79828f6edda6f835cf8c3bf535f771cc64a5'
             'd1c7c3ca8a2cf4797303e7d16838d439bc357bc0cd769436320019445f94f286'
             'b0cccaa7e250d916ed734fafad4db0d46c38a67c46ab9107f9bdc5f33be1b24e'
+            'abf9b81288abf8f945bc197b204d461f7901b463a3db9b9fde964b538ca329c4'
             '4ae3801c581be84d9fbef39b464b69e8703d0c17be01ee8095679018dfb14e01'
             'ce7a27f9d7ba521215aa6e7acee115b099e5734d3cecfbb7ffac04a56f210608'
             '021ed4fe8cccfd512be80f81b82b1cd77c0470ad77c2077f4ec08afeb03f257d'
@@ -140,7 +142,7 @@ sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
             '5d144dd7ee33b0d0dab7c317aa40bc7523250376329b634ead7c3e98001d68b8'
             '830df4e2d33fc7386a24328603c80d421060cd23834cf9ef8210fd81a5c2be74'
             '5ac64e7824c715466556e9aa0e0cf59c3e403cbf9c1894a7b7ac9f7376f6f8eb'
-            '2c758404727c1d2f4c03977c335e9e9b23c505dc1634d53a25c643446b1b3806'
+            'ed7e03e8d2acbde598388c3907141088caae19ef88c62a0c0c5ce7f0b97a7382'
             'c07f9ba10212859e2db09b0904c681375181f368aeabde8f8dc1379fa3b674dc'
             '18f8113ca4d8cdfec13500a1b53be4c154bccad89c31662c5be819e42924a2aa'
             '31ed0333e8688cc30862927d24ac0b4b81561c25b75928576bc1c4bff6bef7bf'
@@ -183,6 +185,7 @@ prepare() {
   patch --fuzz=0 -Np1 -i "${srcdir}/0005-require-qualified-reranking.patch"
   patch --fuzz=0 -d backend -Np1 -i "${srcdir}/0006-enforce-session-epoch.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0015-copy-only-attached-files.patch"
+  patch --fuzz=0 -Np1 -i "${srcdir}/0014-refuse-local-machines.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0007-keep-rag-credentials-external.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0008-page-qdrant-scroll.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0009-authenticate-service-peers.patch"
