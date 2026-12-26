@@ -125,7 +125,7 @@ class OpenWebUIOfflinePackageEvidenceTests(unittest.TestCase):
         )
 
         # The record is the dated 0.11.0-3 checkpoint. The recipe now builds
-        # from the 0.11.4 closures, which test_open_webui_package binds, so
+        # from the 0.14.3 closures, which test_open_webui_package binds, so
         # the record's assets are no longer recipe inputs.
         srcinfo = (PACKAGE_DIR / ".SRCINFO").read_text(encoding="utf-8")
         for asset in release["assets"]:
@@ -280,12 +280,6 @@ class OpenWebUIOfflinePackageEvidenceTests(unittest.TestCase):
         self.assertEqual(
             inspected["server_private_distributions_absent"],
             HISTORICAL_INSPECTION_TOOL.with_name("open-webui-system-providers.txt")
-            .read_text(encoding="utf-8")
-            .splitlines(),
-        )
-        self.assertEqual(
-            inspected["server_private_distributions_absent"],
-            (PACKAGE_DIR / "open-webui-system-providers.txt")
             .read_text(encoding="utf-8")
             .splitlines(),
         )

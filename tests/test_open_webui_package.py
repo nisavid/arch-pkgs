@@ -8,8 +8,11 @@ import re
 import shlex
 import socketserver
 import subprocess
+import sys
 import tempfile
+import textwrap
 import threading
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -27,8 +30,8 @@ def read(path: Path) -> str:
 def environment_assignments(text: str) -> dict[str, str]:
     """Parse the active assignments of a systemd EnvironmentFile.
 
-    Covers the forms these files use: comments, blank lines, plain values, and
-    double-quoted values that span lines.
+    Covers the forms these files use: comments, blank lines, plain values,
+    single-quoted values, and double-quoted values that span lines.
     """
 
     values: dict[str, str] = {}
@@ -45,6 +48,10 @@ def environment_assignments(text: str) -> dict[str, str]:
             while not value.endswith('"'):
                 value += "\n" + next(lines)
             value = value[:-1]
+        elif value.startswith("'"):
+            if value.count("'") != 2 or not value.endswith("'"):
+                raise ValueError(f"{key} is not a single-quoted value")
+            value = value[1:-1]
         if key in values:
             raise ValueError(f"{key} is assigned twice")
         values[key] = value
@@ -101,6 +108,9 @@ PACKAGED_DEFAULT_KEYS = frozenset(
         "BYPASS_MODEL_ACCESS_CONTROL",
         "BYPASS_RETRIEVAL_ACCESS_CONTROL",
         "ENABLE_PLUGINS",
+        "ENABLE_TOOLS",
+        "ENABLE_FUNCTIONS",
+        "ENABLE_TOOL_SERVERS",
         "ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS",
         "ENABLE_DIRECT_CONNECTIONS",
         "ENABLE_OPENAI_API_PASSTHROUGH",
@@ -113,6 +123,8 @@ PACKAGED_DEFAULT_KEYS = frozenset(
         "USER_PERMISSIONS_FEATURES_CODE_INTERPRETER",
         "ENABLE_AUTOMATIONS",
         "USER_PERMISSIONS_FEATURES_AUTOMATIONS",
+        "ENABLE_PROGRAMMATIC_TOOL_CALLING",
+        "ENABLE_TOOL_SANDBOX",
         "ENABLE_OLLAMA_API",
         "ENABLE_OPENAI_API",
         "VECTOR_DB",
@@ -126,6 +138,7 @@ PACKAGED_DEFAULT_KEYS = frozenset(
         "RAG_RERANKING_ENGINE",
         "ENABLE_RAG_HYBRID_SEARCH",
         "RAG_EXTERNAL_RERANKER_TIMEOUT",
+        "DEFAULT_MODEL_METADATA",
         "REDIS_KEY_PREFIX",
         "ENABLE_STAR_SESSIONS_MIDDLEWARE",
         "WEBSOCKET_MANAGER",
@@ -145,6 +158,106 @@ HOUSEHOLD_PROFILE_GUARD = (
 )
 
 
+# True only for the exact exception that FastAPI and Qdrant's client expect.
+ORJSON_PROBE = """
+import importlib.util
+def blocked():
+    try:
+        import orjson
+    except ModuleNotFoundError:
+        return importlib.util.find_spec("orjson") is None
+    return False
+"""
+# The lookup order of pydantic_monty/_binary.py. With OPEN_WEBUI_PRIVATE_SITE
+# set to a built package's private site-packages, that file itself is used.
+MONTY_LOOKUP = """
+import os, shutil, sysconfig
+def find_monty_binary():
+    if named := os.environ.get("MONTY_BIN"):
+        return named
+    for scheme in (sysconfig.get_default_scheme(), "posix_user"):
+        program = os.path.join(sysconfig.get_path("scripts", scheme), "monty")
+        if os.path.isfile(program):
+            return program
+    return shutil.which("monty")
+"""
+
+
+@contextlib.contextmanager
+def packaged_launcher(app: str):
+    """Run the packaged launcher on a stub Open WebUI whose app() body is `app`.
+
+    `system` stands for the system's packages and holds an orjson. `state` is
+    the service account's home and working directory, as in the unit.
+    """
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        site, system, state = root / "site", root / "system", root / "state"
+        credentials = root / "credentials"
+        for path in (site / "open_webui", system, state, credentials):
+            path.mkdir(parents=True)
+        (system / "orjson.py").write_text("loads = None\n", encoding="utf-8")
+        for name, text in {
+            "sitecustomize.py": read(OPEN_WEBUI / "open-webui-sitecustomize.py"),
+            "probe.py": ORJSON_PROBE,
+            "open_webui_service_tls.py": "def configure_or_exit(): pass\n",
+            "open_webui/__init__.py": "def app():\n" + textwrap.indent(app, "    "),
+            "open_webui/env.py": (
+                "import importlib.util\nfrom probe import blocked\n"
+                "VERSION = [blocked(), importlib.util.find_spec('state_module') is None]\n"
+            ),
+        }.items():
+            (site / name).write_text(text, encoding="utf-8")
+        for name in (
+            "webui-secret-key",
+            "oauth-client-info-encryption-key",
+            "oauth-session-token-encryption-key",
+            "valkey-url",
+            "qdrant-runtime-api-key",
+        ):
+            (credentials / name).write_text(name, encoding="utf-8")
+        wrapper = root / "open-webui-wrapper"
+        wrapper.write_text(
+            read(OPEN_WEBUI / "open-webui-wrapper")
+            .replace("/usr/bin/python", sys.executable)
+            .replace("/opt/open-webui/lib/python3.14/site-packages", str(site)),
+            encoding="utf-8",
+        )
+        environment = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(state),
+            "PYTHONPATH": str(system),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "CREDENTIALS_DIRECTORY": str(credentials),
+            "VECTOR_DB": "qdrant",
+        }
+
+        def run(*command, **extra):
+            result = subprocess.run(
+                command,
+                env={**environment, **extra},
+                cwd=state,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode:
+                raise AssertionError(f"{command}: {result.stderr}")
+            return result.stdout.strip()
+
+        yield types.SimpleNamespace(
+            root=root,
+            site=site,
+            system=system,
+            state=state,
+            run=run,
+            launch=lambda *arguments, **extra: run(
+                "/bin/sh", str(wrapper), *arguments, **extra
+            ),
+        )
+
+
 def household_profile_guard(service: str) -> list[str]:
     """The guard's argv, as systemd splits its unit-file quoting."""
 
@@ -158,19 +271,24 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
     def test_recipe_binds_exact_release_and_frozen_closures(self):
         recipe = read(OPEN_WEBUI / "PKGBUILD")
 
-        self.assertIn("pkgver=0.11.4", recipe)
+        self.assertIn("pkgver=0.14.3", recipe)
         self.assertIn(
-            "1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0",
+            "2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89",
             recipe,
         )
         self.assertIn(
-            "e4c2b02607ae984ec8ec08f3f9e02a8de06b1226af0f2df37fe2fab7f9d52523",
+            "3ac23e4b582f73fafa2ad3c91a1798ede29821b1531b893c46ed701b0289a2d6",
             recipe,
         )
         self.assertIn("open-webui-private-requirements.lock", recipe)
         self.assertIn('python "${srcdir}/verify-open-webui-private-lock.py"', recipe)
         self.assertNotIn("'SKIP'", recipe)
-        self.assertEqual(recipe.count("patch --fuzz=0"), 12)
+        self.assertEqual(recipe.count("patch --fuzz=0"), 14)
+        self.assertIn(
+            '-i "${srcdir}/0006-enforce-session-epoch.patch"\n'
+            '  patch --fuzz=0 -Np1 -i "${srcdir}/0015-copy-only-attached-files.patch"\n',
+            recipe,
+        )
         for provenance_asset in (
             "open-webui-private-constraints.txt",
             "open-webui-system-providers.txt",
@@ -188,6 +306,8 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             "0010-isolate-explicit-redis-trust.patch",
             "0011-require-admin-bootstrap.patch",
             "0012-bind-url-collections-to-owner.patch",
+            "0013-select-frontend-releases.patch",
+            "0015-copy-only-attached-files.patch",
             "open-webui-service-tls.py",
             "open-webui-rag-gate.py",
             "open-webui-session-epoch-ledger.py",
@@ -205,7 +325,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertGreaterEqual(recipe.count("--no-deps"), 2)
         self.assertIn("npm ci", read(OPEN_WEBUI / "0003-build-frozen-frontend.patch"))
         self.assertIn(
-            "0ab15d00cda8a7dca4499d11960ea4532db5827ad5f55975c1062f6434cfbe9a",
+            "198658434ac1bcdcb3e5b404328e217caeaa71ea5abdc09e30ba2df126aea0e2",
             recipe,
         )
         self.assertIn("LC_ALL=C sort -z", recipe)
@@ -218,9 +338,9 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         lock = lock_bytes.decode()
         entries = re.findall(r"(?m)^([A-Za-z0-9][A-Za-z0-9._-]*)==([^ \\\n]+)", lock)
 
-        self.assertEqual(len(entries), 200)
-        self.assertEqual(len({name.casefold().replace("_", "-") for name, _ in entries}), 200)
-        self.assertIn(("qdrant-client", "1.18.0"), entries)
+        self.assertEqual(len(entries), 161)
+        self.assertEqual(len({name.casefold().replace("_", "-") for name, _ in entries}), 161)
+        self.assertIn(("qdrant-client", "1.20.0"), entries)
         self.assertIn(("portalocker", "3.2.0"), entries)
         # GHSA-82r6-8w77-94w6: upstream locks the affected anyio 4.14.0 (#118).
         self.assertIn(
@@ -231,7 +351,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         )
         self.assertEqual(
             hashlib.sha256(lock_bytes).hexdigest(),
-            "185b40a6792677c8ece3315945de9b2480afa09bada9ce9ccc2d7890d97ae1c3",
+            "9106b5e27ed458cba9412bbee2b44167952442ca8fba80a24228a12215b550bc",
         )
         for block in re.split(r"(?m)(?=^[A-Za-z0-9][A-Za-z0-9._-]*==)", lock):
             if re.search(r"(?m)^[A-Za-z0-9][A-Za-z0-9._-]*==", block):
@@ -244,7 +364,6 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             "faster-whisper",
             "numpy",
             "onnxruntime",
-            "opencv-python",
             "opencv-python-headless",
             "pandas",
             "pillow",
@@ -273,15 +392,15 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             text=True,
         ).stdout
 
-        self.assertIn("pkgrel=5", recipe)
+        self.assertIn("pkgrel=1", recipe)
         self.assertIn(
-            "_npm_closure_release=open-webui-0.11.4-offline-closures-v1", recipe
+            "_npm_closure_release=open-webui-0.14.3-offline-closures-v2", recipe
         )
         lock_digest = hashlib.sha256(
             (OPEN_WEBUI / "open-webui-private-requirements.lock").read_bytes()
         ).hexdigest()
         self.assertIn(
-            "_python_closure_release=open-webui-0.11.4-python-closure-"
+            "_python_closure_release=open-webui-0.14.3-python-closure-"
             f"{lock_digest[:8]}",
             recipe,
         )
@@ -297,12 +416,12 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         )
         for asset, digest in (
             (
-                "open-webui-npm-offline-closure-0.11.4.tar.zst",
-                "617abc7d60da12f080faa690de989fff38eb4cd40b519256cce35a48086b9438",
+                "open-webui-npm-offline-closure-0.14.3.tar.zst",
+                "165f4d50aeb6734cb2bf68ba9cd78df665b980484c655d7e93e961ade0f5e81d",
             ),
             (
-                "open-webui-python-offline-closure-0.11.4-cp314-x86_64.tar.zst",
-                "65b62d21888830ae6d25a3077626b9e1a3faca2aaa192ebe2a468a86bc40e704",
+                "open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst",
+                "4e7682620512a42a66c2359e65147105d5dbe0d47ddb556c8887a1011a71718d",
             ),
         ):
             self.assertIn(asset, source_info)
@@ -317,6 +436,11 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertIn('npm-offline-closure.py" seed', recipe)
         self.assertIn('python-offline-closure.py" verify-archive', recipe)
         self.assertIn("NPM_CONFIG_OFFLINE=true", recipe)
+        self.assertIn("NPM_CONFIG_ALLOW_REMOTE=root", recipe)
+        self.assertLess(
+            recipe.index('-i "${srcdir}/0013-select-frontend-releases.patch"'),
+            recipe.index('npm-offline-closure.py" seed'),
+        )
         self.assertIn("npm, 'ci', '--offline'", frontend_patch)
         for argument in (
             "--offline",
@@ -333,17 +457,16 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         verifier = read(OPEN_WEBUI / "verify-open-webui-private-lock.py")
 
         self.assertTrue(lock.startswith("# Generated by generate-open-webui-private-lock.zsh"))
-        self.assertEqual(len(constraints), 200)
+        self.assertEqual(len(constraints), 161)
         self.assertEqual(constraints, sorted(set(constraints)))
-        self.assertEqual(len(providers), 21)
+        self.assertEqual(len(providers), 20)
         self.assertEqual(providers, sorted(set(providers)))
         self.assertIn("portalocker==3.2.0", constraints)
-        self.assertIn("qdrant-client==1.18.0", constraints)
-        self.assertIn("anyio==4.14.2", constraints)
+        self.assertIn("qdrant-client==1.20.0", constraints)
         for binding in (
-            "f0c49cfa1936887c3447cb4c33cbbfdd2064aa0937140ec1c0520523efae5392",
+            "e4856018f0286c06f32d1b79ea15708f86fad3746d22c0ea24df552bc432883a",
             "x86_64-unknown-linux-gnu",
-            "2026-09-21T19:31:44Z",
+            "2026-12-18T17:27:25Z",
             "--generate-hashes",
             "--default-index https://pypi.org/simple",
             "--no-header",
@@ -372,6 +495,395 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                 OPEN_WEBUI / "open-webui-private-requirements.lock"
             ),
         )
+
+    def test_datasets_is_left_out_of_the_project_file_and_the_lock(self):
+        patch = read(OPEN_WEBUI / "0002-use-system-ml-stack.patch")
+        removed = re.findall(r'(?m)^-    "([A-Za-z0-9._-]+)==', patch)
+        self.assertIn("datasets", removed)
+        self.assertNotRegex(patch, r'(?m)^[+ ]    "datasets\b')
+        self.assertRegex(patch, r"(?m)^# datasets is dropped too")
+
+        # datasets, plus what only datasets brings in. No system package stands in.
+        left_out = {
+            "datasets",
+            "dill",
+            "filelock",
+            "fsspec",
+            "hf-xet",
+            "huggingface-hub",
+            "multiprocess",
+            "xxhash",
+        }
+        for name in (
+            "open-webui-private-constraints.txt",
+            "open-webui-private-requirements.lock",
+            "open-webui-system-providers.txt",
+        ):
+            names = {
+                re.split(r"[= ]", line)[0]
+                for line in read(OPEN_WEBUI / name).splitlines()
+                if line and not line.startswith(("#", " "))
+            }
+            self.assertTrue(left_out.isdisjoint(names), name)
+        self.assertNotIn("python-datasets", read(OPEN_WEBUI / "PKGBUILD"))
+
+    def test_chromadb_and_what_only_it_needs_are_left_out(self):
+        def load(name, filename):
+            spec = importlib.util.spec_from_file_location(name, OPEN_WEBUI / filename)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        verifier = load("verify_open_webui_removed", "verify-open-webui-private-lock.py")
+        inspector = load("inspect_open_webui_removed", "inspect-open-webui-package.py")
+        removed = verifier.EXPECTED_REMOVED
+        self.assertEqual(len(removed), 21)
+        self.assertIn("chromadb", removed)
+        self.assertIn("orjson", removed)
+        self.assertEqual(verifier.EXPECTED_RETAINED, ("packaging", "shellingham", "typer"))
+        self.assertEqual(sorted(inspector.REMOVED_ROOTS), sorted(removed))
+
+        requirements = verifier.parse_hashed_requirements(
+            OPEN_WEBUI / "open-webui-private-requirements.lock"
+        )
+        self.assertTrue(set(removed).isdisjoint(requirements))
+        self.assertLessEqual(set(verifier.EXPECTED_RETAINED), set(requirements))
+
+        verifier.verify_no_removed(requirements, "lock")
+        for name in removed:
+            with self.subTest(removed=name), self.assertRaisesRegex(
+                verifier.VerificationError, f"lock contains removed distributions: {name}$"
+            ):
+                verifier.verify_no_removed([*requirements, name], "lock")
+
+    def test_project_file_names_the_shipped_direct_dependencies(self):
+        patch = read(OPEN_WEBUI / "0002-use-system-ml-stack.patch")
+        self.assertRegex(patch, r'(?m)^-    "chromadb==')
+        self.assertNotRegex(patch, r'(?m)^[+ ]    "chromadb\b')
+        # Every version the patch sets is the one the package installs.
+        selected = re.findall(r'(?m)^\+    "([A-Za-z0-9._-]+==[^"]+)"', patch)
+        self.assertEqual(selected, ["pypdf==7.2.0"])
+        constraints = read(OPEN_WEBUI / "open-webui-private-constraints.txt").splitlines()
+        self.assertLessEqual(set(selected), set(constraints))
+
+    def test_private_lock_verifier_recomputes_what_only_chromadb_needs(self):
+        spec = importlib.util.spec_from_file_location(
+            "verify_open_webui_chromadb_closure",
+            OPEN_WEBUI / "verify-open-webui-private-lock.py",
+        )
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+
+        def lock(root=("chromadb", "idna"), drop=(), extra=()):
+            needs = [
+                name
+                for name in (*verifier.EXPECTED_REMOVED, *verifier.EXPECTED_RETAINED, *extra)
+                if name != "chromadb" and name not in drop
+            ]
+            return {
+                "package": [
+                    {
+                        "name": "open-webui",
+                        "dependencies": [{"name": name} for name in root],
+                        "optional-dependencies": {"all": [{"name": "qdrant-client"}]},
+                    },
+                    {
+                        "name": "chromadb",
+                        "version": "1",
+                        "dependencies": [{"name": name} for name in needs],
+                    },
+                    {"name": "idna", "version": "1"},
+                    {"name": "qdrant-client", "version": "1"},
+                    *({"name": name, "version": "1"} for name in needs),
+                ]
+            }
+
+        self.assertEqual(
+            sorted(verifier.remove_chromadb_closure(lock(), ())),
+            ["idna", "packaging", "qdrant-client", "shellingham", "typer"],
+        )
+        for label, changed, message in (
+            ("new", lock(extra=("newcomer",)), r"unrecorded=\['newcomer'\], stale=\[\]"),
+            ("gone", lock(drop=("mmh3",)), r"unrecorded=\[\], stale=\['mmh3'\]"),
+            (
+                "needed elsewhere",
+                lock(root=("chromadb", "idna", "tenacity")),
+                r"unrecorded=\[\], stale=\['tenacity'\]",
+            ),
+        ):
+            with self.subTest(change=label), self.assertRaisesRegex(
+                verifier.VerificationError, message
+            ):
+                verifier.remove_chromadb_closure(changed, ())
+
+    def test_every_packaged_python_entry_point_blocks_a_present_orjson(self):
+        recipe = read(OPEN_WEBUI / "PKGBUILD")
+        self.assertIn(
+            'install -Dm644 "${srcdir}/open-webui-sitecustomize.py" "${_site}/sitecustomize.py"',
+            recipe,
+        )
+        # Every executable the recipe installs. A new one must join this test.
+        installed = re.findall(r'install -Dm755 "\$\{srcdir\}/([^"]+)"', recipe)
+        self.assertEqual(
+            sorted(installed),
+            [
+                "open-webui-commission-admin",
+                "open-webui-session-epoch-ledger.py",
+                "open-webui-wrapper",
+            ],
+        )
+
+        app = textwrap.dedent(
+            """
+            import json, multiprocessing, subprocess, sys
+            from probe import blocked
+            child = subprocess.run(
+                [sys.executable, "-c", "from probe import blocked; print(blocked())"],
+                capture_output=True, text=True, check=True).stdout.strip()
+            with multiprocessing.get_context("spawn").Pool(1) as pool:
+                spawned = pool.apply(blocked)
+            print(json.dumps([blocked(), child, spawned]))
+            """
+        )
+        with packaged_launcher(app) as launcher:
+            # Control: without the block, this orjson is importable.
+            find = "import orjson; print('found')"
+            self.assertEqual(launcher.run(sys.executable, "-c", find), "found")
+            self.assertEqual(json.loads(launcher.launch("serve")), [True, "True", True])
+            self.assertEqual(launcher.launch("--version"), "[True, True]")
+
+            for name in ("open-webui-commission-admin", "open-webui-session-epoch-ledger.py"):
+                helper = OPEN_WEBUI / name
+                load = f"import runpy; runpy.run_path({str(helper)!r}, run_name='helper')\n"
+                with self.subTest(helper=name, started="by python"):
+                    # Covers the helper's own entry: its first line has no effect here.
+                    self.assertEqual(
+                        launcher.run(
+                            sys.executable, "-c", f"{ORJSON_PROBE}{load}print(blocked())"
+                        ),
+                        "True",
+                    )
+                with self.subTest(helper=name, started="by its first line"):
+                    first_line = read(helper).splitlines()[0]
+                    self.assertEqual(first_line, "#!/usr/bin/python -IS")
+                    script = launcher.root / "first-line-probe"
+                    script.write_text(
+                        first_line.replace("/usr/bin/python", sys.executable)
+                        + f"\nimport sys\n{ORJSON_PROBE}"
+                        # Before the helper's own entry, then with the helper loaded.
+                        "print('orjson' in sys.modules, blocked(), sys.flags.isolated,"
+                        " sys.flags.no_site)\n"
+                        f"{load}print(blocked())\n",
+                        encoding="utf-8",
+                    )
+                    script.chmod(0o755)
+                    self.assertEqual(
+                        launcher.run(str(script)).split(),
+                        ["False", "True", "1", "1", "True"],
+                    )
+
+    def test_launcher_imports_nothing_the_service_account_can_write(self):
+        look = (
+            "import importlib.util, json\n"
+            "from probe import blocked\n"
+            "print(json.dumps([blocked(), importlib.util.find_spec('state_module') is None]))\n"
+        )
+        app = f"import subprocess, sys\n{look}subprocess.run([sys.executable, '-c', {look!r}], check=True)\n"
+        app = app.replace("subprocess.run(", "sys.stdout.flush()\nsubprocess.run(")
+        with packaged_launcher(app) as launcher:
+            user_site = Path(
+                launcher.run(
+                    sys.executable, "-c", "import site; print(site.getusersitepackages())"
+                )
+            )
+            self.assertTrue(user_site.is_relative_to(launcher.state), user_site)
+            user_site.mkdir(parents=True)
+            (user_site / "usercustomize.py").write_text(
+                "import sys\nsys.modules.pop('orjson', None)\n", encoding="utf-8"
+            )
+            (launcher.state / "state_module.py").write_text("", encoding="utf-8")
+
+            # Control: the launcher's PYTHONPATH alone lets both files in.
+            path = f"{launcher.site}:{launcher.system}"
+            self.assertEqual(
+                json.loads(launcher.run(sys.executable, "-c", look, PYTHONPATH=path)),
+                [False, False],
+            )
+            self.assertEqual(
+                [json.loads(line) for line in launcher.launch("serve").splitlines()],
+                [[True, True], [True, True]],
+            )
+            self.assertEqual(launcher.launch("--version"), "[True, True]")
+
+    def test_launcher_keeps_pydantic_monty_from_finding_a_program(self):
+        app = textwrap.dedent(
+            """
+            import json, subprocess
+            from monty_lookup import find_monty_binary
+            program = find_monty_binary()
+            try:
+                output = subprocess.run([program], capture_output=True, text=True).stdout
+            except FileNotFoundError:
+                output = None
+            print(json.dumps([program, output]))
+            """
+        )
+        absent = "/usr/lib/open-webui/monty-not-packaged"
+        private_site = os.environ.get("OPEN_WEBUI_PRIVATE_SITE")
+        lookup = (
+            read(Path(private_site) / "pydantic_monty/_binary.py")
+            if private_site
+            else MONTY_LOOKUP
+        )
+        with packaged_launcher(app) as launcher:
+            (launcher.site / "monty_lookup.py").write_text(lookup, encoding="utf-8")
+            on_path = launcher.root / "path/monty"
+            in_home = launcher.state / ".local/bin/monty"
+            for decoy in (on_path, in_home):
+                decoy.parent.mkdir(parents=True)
+                decoy.write_text("#!/bin/sh\necho decoy\n", encoding="utf-8")
+                decoy.chmod(0o755)
+            path = {"PATH": f"{on_path.parent}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+
+            # Control: without the launcher's value, each decoy runs.
+            start = [sys.executable, "-c", "from open_webui import app; app()"]
+            python_path = {"PYTHONPATH": str(launcher.site)}
+            for decoy in (in_home, on_path):
+                self.assertEqual(
+                    json.loads(launcher.run(*start, **path, **python_path)),
+                    [str(decoy), "decoy\n"],
+                )
+                if decoy == in_home:
+                    in_home.rename(in_home.with_name("monty-aside"))
+            in_home.with_name("monty-aside").rename(in_home)
+
+            for inherited in ({}, {"MONTY_BIN": str(on_path)}, {"MONTY_BIN": ""}):
+                with self.subTest(inherited=inherited):
+                    self.assertEqual(
+                        json.loads(launcher.launch("serve", **path, **inherited)),
+                        [absent, None],
+                    )
+
+    def test_recipe_ships_no_program_of_a_private_distribution(self):
+        recipe = read(OPEN_WEBUI / "PKGBUILD")
+        cleanup = re.search(
+            r"""(?m)^  rm -rf "\$\{_site\}/bin"\n  find "\$\{_site\}" .*$""", recipe
+        )
+        self.assertIsNotNone(cleanup)
+        # Everything that adds to the private site has run by then.
+        self.assertGreater(cleanup.start(), recipe.rindex("uv pip install"))
+        with tempfile.TemporaryDirectory() as directory:
+            site = Path(directory)
+            modes = {
+                "bin/monty": 0o755,
+                "package/cli.py": 0o755,
+                "package/module.py": 0o644,
+                "package/completion.sh": 0o755,
+                "package/LICENSE": 0o755,
+                "package/other-only": 0o641,
+                "package/group-only": 0o654,
+                "package/owner-only": 0o744,
+                "package/module.sox": 0o755,
+                "package/native.so-notes": 0o755,
+                "package.so/run": 0o755,
+                "package.so.1/run": 0o755,
+                "package/native.so": 0o755,
+                "package.libs/libnative.so.1.2": 0o755,
+            }
+            for name, mode in modes.items():
+                (site / name).parent.mkdir(exist_ok=True)
+                (site / name).write_text("", encoding="utf-8")
+                (site / name).chmod(mode)
+            subprocess.run(
+                ["bash", "-euc", cleanup.group()], env={**os.environ, "_site": directory}, check=True
+            )
+            self.assertEqual(
+                {
+                    str(path.relative_to(site)): path.stat().st_mode & 0o777
+                    for path in site.rglob("*")
+                    if path.is_file()
+                },
+                {
+                    "package/cli.py": 0o644,
+                    "package/module.py": 0o644,
+                    "package/completion.sh": 0o644,
+                    "package/LICENSE": 0o644,
+                    "package/other-only": 0o640,
+                    "package/group-only": 0o644,
+                    "package/owner-only": 0o644,
+                    "package/module.sox": 0o644,
+                    "package/native.so-notes": 0o644,
+                    "package.so/run": 0o644,
+                    "package.so.1/run": 0o644,
+                    "package/native.so": 0o755,
+                    "package.libs/libnative.so.1.2": 0o755,
+                },
+            )
+
+    def test_launcher_refuses_any_vector_store_but_qdrant(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in (
+                "webui-secret-key",
+                "oauth-client-info-encryption-key",
+                "oauth-session-token-encryption-key",
+                "valkey-url",
+                "qdrant-runtime-api-key",
+            ):
+                (root / name).write_text(name, encoding="utf-8")
+            wrapper = root / "open-webui-wrapper"
+            wrapper.write_text(
+                read(OPEN_WEBUI / "open-webui-wrapper").replace(
+                    "/usr/bin/python", "/bin/echo started"
+                ),
+                encoding="utf-8",
+            )
+            for value in (None, "", "chroma", "Qdrant", "qdrant ", "pgvector", "qdrant"):
+                environment = {
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                    "CREDENTIALS_DIRECTORY": directory,
+                } | ({} if value is None else {"VECTOR_DB": value})
+                result = subprocess.run(
+                    ["/bin/sh", str(wrapper), "serve"],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                with self.subTest(value=value):
+                    if value == "qdrant":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue(result.stdout.startswith("started"))
+                        continue
+                    self.assertEqual(result.returncode, 78)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("supports only VECTOR_DB=qdrant", result.stderr)
+                    self.assertIn(
+                        f"VECTOR_DB is '{value}'" if value else "VECTOR_DB is not set",
+                        result.stderr,
+                    )
+
+    def test_frontend_build_sets_the_release_version_and_commit(self):
+        patch = read(OPEN_WEBUI / "0003-build-frozen-frontend.patch")
+        recipe = read(OPEN_WEBUI / "PKGBUILD")
+        pkgver = re.search(r"(?m)^pkgver=(.+)$", recipe).group(1)
+        self.assertIn("+        os.environ['npm_package_version'] = release\n", patch)
+        self.assertIn(
+            f"+        os.environ['APP_BUILD_HASH'] = {{'{pkgver}': "
+            "'dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5'}[release]\n",
+            patch,
+        )
+        self.assertIn("npm, 'run', 'crypto:verify'", patch)
+        self.assertNotIn("APP_BUILD_HASH", recipe)
+
+    def test_only_the_recipe_sets_the_frontend_heap_limit(self):
+        recipe = read(OPEN_WEBUI / "PKGBUILD")
+        patch = read(OPEN_WEBUI / "0003-build-frozen-frontend.patch")
+        self.assertEqual(
+            re.findall(r"(?m)^ *export NODE_OPTIONS=(.*)$", recipe),
+            ['"--max-old-space-size=12288"'],
+        )
+        self.assertNotRegex(patch, r"(?m)^[+-].*max.old.space.size")
 
     def test_private_lock_verifier_rejects_a_locked_but_unrelated_root_swap(self):
         spec = importlib.util.spec_from_file_location(
@@ -441,10 +953,32 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         verifier = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(verifier)
 
-        # GHSA-82r6-8w77-94w6 affects anyio <= 4.14.1 (#118).
-        self.assertEqual(
-            verifier.EXPECTED_SECURITY_OVERRIDES, {"anyio": ("4.14.0", "4.14.2")}
-        )
+        recorded = {
+            "anyio": ("4.14.0", "4.14.2"),
+            "certifi": ("2026.6.17", "2026.11.20"),
+            "h2": ("4.3.0", "4.4.1"),
+            "hpack": ("4.1.0", "4.2.0"),
+            "mako": ("1.3.12", "1.4.3"),
+            "multidict": ("6.7.1", "6.9.1"),
+            "opentelemetry-api": ("1.44.0", "1.45.3"),
+            "pyasn1": ("0.6.3", "0.6.5"),
+            "pypdf": ("6.21.4", "7.2.0"),
+            "urllib3": ("2.7.0", "2.8.1"),
+        }
+        self.assertEqual(verifier.EXPECTED_SECURITY_OVERRIDES, recorded)
+        constraints = read(OPEN_WEBUI / "open-webui-private-constraints.txt").splitlines()
+        lock = read(OPEN_WEBUI / "open-webui-private-requirements.lock")
+        readme = read(OPEN_WEBUI / "README.md")
+        for name, (locked, selected) in recorded.items():
+            with self.subTest(override=name):
+                self.assertIn(f"{name}=={selected}", constraints)
+                self.assertIn(f"\n{name}=={selected} \\\n", lock)
+                self.assertRegex(
+                    readme,
+                    rf"(?m)^\| `{name}` \| {re.escape(locked)} \| {re.escape(selected)} "
+                    r"\| GHSA-",
+                )
+
         overrides = {"anyio": ("4.14.0", "4.14.2")}
         upstream = {"anyio": "4.14.0", "idna": "3.10"}
         selected = verifier.apply_security_overrides(upstream, overrides)
@@ -460,18 +994,18 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             ):
                 verifier.apply_security_overrides(stale, overrides)
 
-        # The override must flow through verify_upstream_binding, the path main() uses:
-        # only the replacement version satisfies it, never an arbitrary one.
-        target = {"anyio": "4.14.0", "idna": "3.10"}
-        with mock.patch.object(verifier, "target_private_closure", return_value=target):
-            verifier.verify_upstream_binding({}, {"anyio": "4.14.2", "idna": "3.10"})
-            for version in ("4.14.0", "4.14.1", "4.14.3"):
-                with self.subTest(version=version), self.assertRaisesRegex(
-                    verifier.VerificationError, "drifted=\\['anyio'\\]"
-                ):
-                    verifier.verify_upstream_binding(
-                        {}, {"anyio": version, "idna": "3.10"}
-                    )
+        # The overrides must flow through verify_upstream_binding, the path main() uses:
+        # only each replacement version satisfies it, never an arbitrary one.
+        target = {"idna": "3.10"} | {name: pair[0] for name, pair in recorded.items()}
+        accepted = {"idna": "3.10"} | {name: pair[1] for name, pair in recorded.items()}
+        with mock.patch.object(verifier, "remove_chromadb_closure", return_value=target):
+            verifier.verify_upstream_binding({}, accepted)
+            for name, (locked, selected) in recorded.items():
+                for version in (locked, f"{selected}.1"):
+                    with self.subTest(override=name, version=version), self.assertRaisesRegex(
+                        verifier.VerificationError, rf"drifted=\['{name}'\]"
+                    ):
+                        verifier.verify_upstream_binding({}, accepted | {name: version})
 
     def test_provider_boundary_rejects_missing_system_file_inventories(self):
         verifier_path = OPEN_WEBUI / "verify-open-webui-provider-boundary.py"
@@ -627,6 +1161,8 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             ("ENABLE_CODE_INTERPRETER", "false"),
             ("ENABLE_AUTOMATIONS", "false"),
             ("USER_PERMISSIONS_FEATURES_AUTOMATIONS", "false"),
+            ("ENABLE_PROGRAMMATIC_TOOL_CALLING", "false"),
+            ("ENABLE_TOOL_SANDBOX", "false"),
             ("VECTOR_DB", "qdrant"),
             ("QDRANT_COLLECTION_PREFIX", "open-webui-rag-v1"),
             ("ENABLE_QDRANT_MULTITENANCY_MODE", "true"),
@@ -867,6 +1403,49 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                 setting,
             )
             self.assertEqual(prefix, f"<|im_start|>system\n{input_type}<|im_end|>\n<|im_start|>user\n")
+
+    def test_recipe_ships_the_default_tokenizer_data(self):
+        url = (
+            "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken"
+        )
+        digest = "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7"
+        installed = "/usr/share/open-webui/cl100k_base.tiktoken"
+        listed: dict[str, list[str]] = {"source": [], "sha256sums": []}
+        for line in read(OPEN_WEBUI / ".SRCINFO").splitlines():
+            key, _, value = line.strip().partition(" = ")
+            if key in listed:
+                listed[key].append(value)
+        self.assertEqual(len(listed["source"]), len(listed["sha256sums"]))
+        self.assertEqual(
+            dict(zip(listed["source"], listed["sha256sums"]))[url], digest
+        )
+        self.assertIn(
+            'install -Dm644 "${srcdir}/cl100k_base.tiktoken" \\\n'
+            f'    "${{pkgdir}}{installed}"',
+            read(OPEN_WEBUI / "PKGBUILD"),
+        )
+
+        # tiktoken finds an encoding in its cache under the SHA-1 of the URL.
+        cache = environment_assignments(read(OPEN_WEBUI / "open-webui.env"))[
+            "TIKTOKEN_CACHE_DIR"
+        ]
+        name = hashlib.sha1(url.encode()).hexdigest()
+        rules = read(OPEN_WEBUI / "open-webui.tmpfiles").splitlines()
+        folder = f"d {cache} 0750 open-webui open-webui -"
+        link = f"L {cache}/{name} - - - - {installed}"
+        self.assertLess(rules.index(folder), rules.index(link))
+
+        # Both closure archives are published, and neither carries the data.
+        for closure_input in (
+            "open-webui-private-requirements.lock",
+            "npm-offline-closure-manifest.json",
+            "npm-offline-closure.py",
+            "python-offline-closure.py",
+        ):
+            with self.subTest(closure_input):
+                text = read(OPEN_WEBUI / closure_input)
+                self.assertNotIn("cl100k_base", text)
+                self.assertNotIn(digest, text)
 
     def test_session_epoch_state_is_root_owned_and_outside_restore_state(self):
         tmpfiles = read(OPEN_WEBUI / "open-webui.tmpfiles")

@@ -15,11 +15,12 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
-SCHEMA = "arch-pkgs.open-webui.package-inspection.v2"
+SCHEMA = "arch-pkgs.open-webui.package-inspection.v3"
 GENERIC_BUILD_PATHS = {"/build", "/tmp", "/var/tmp"}
 PYODIDE_PREFIX = "open_webui/frontend/pyodide/"
 CRITICAL_FILES = (
     "opt/open-webui/lib/python3.14/site-packages/open_webui_service_tls.py",
+    "opt/open-webui/lib/python3.14/site-packages/sitecustomize.py",
     "etc/open-webui/open-webui.env",
     "usr/bin/open-webui",
     "usr/lib/systemd/system/open-webui.service",
@@ -32,7 +33,15 @@ CRITICAL_FILES = (
     "usr/share/licenses/open-webui/LICENSE",
     "usr/share/licenses/open-webui/LICENSE_HISTORY",
     "usr/share/licenses/open-webui/LICENSE_NOTICE",
+    "usr/share/open-webui/cl100k_base.tiktoken",
 )
+PYTHON_HELPERS = (
+    "usr/lib/open-webui/open-webui-commission-admin",
+    "usr/lib/open-webui/open-webui-session-epoch-ledger",
+)
+PYTHON_HELPER_FIRST_LINE = b"#!/usr/bin/python -IS\n"
+# The launcher sets MONTY_BIN to this path because nothing is installed there.
+ABSENT_MONTY_PROGRAM = "usr/lib/open-webui/monty-not-packaged"
 PROVIDER_ROOTS = {
     "accelerate": ("accelerate",),
     "av": ("av",),
@@ -40,7 +49,6 @@ PROVIDER_ROOTS = {
     "faster-whisper": ("faster_whisper",),
     "numpy": ("numpy",),
     "onnxruntime": ("onnxruntime",),
-    "opencv-python": ("cv2",),
     "opencv-python-headless": ("cv2",),
     "pandas": ("pandas",),
     "pillow": ("PIL",),
@@ -57,6 +65,37 @@ PROVIDER_ROOTS = {
     "transformers": ("transformers",),
 }
 
+# The distributions that verify-open-webui-private-lock.py records in
+# EXPECTED_REMOVED, with the paths each one installs. OpenTelemetry's
+# distributions share one namespace with opentelemetry-api, which stays.
+REMOVED_ROOTS = {
+    "build": ("build",),
+    "chromadb": ("chromadb", "chromadb_rust_bindings", "schemas"),
+    "durationpy": ("durationpy",),
+    "importlib-resources": ("importlib_resources",),
+    "kubernetes": ("kubernetes",),
+    "mmh3": ("mmh3",),
+    "oauthlib": ("oauthlib",),
+    "opentelemetry-exporter-otlp-proto-common": (
+        "opentelemetry/exporter/otlp/proto/common",
+    ),
+    "opentelemetry-exporter-otlp-proto-grpc": (
+        "opentelemetry/exporter/otlp/proto/grpc",
+    ),
+    "opentelemetry-proto": ("opentelemetry/proto",),
+    "opentelemetry-sdk": ("opentelemetry/sdk",),
+    "opentelemetry-semantic-conventions": ("opentelemetry/semconv",),
+    "orjson": ("orjson",),
+    "overrides": ("overrides",),
+    "pybase64": ("pybase64",),
+    "pydantic-settings": ("pydantic_settings",),
+    "pypika": ("pypika",),
+    "pyproject-hooks": ("pyproject_hooks",),
+    "requests-oauthlib": ("requests_oauthlib",),
+    "tenacity": ("tenacity",),
+    "websocket-client": ("websocket",),
+}
+
 
 class InspectionError(RuntimeError):
     """The archive cannot produce an accepted inspection receipt."""
@@ -66,8 +105,8 @@ def canonical_name(value: str) -> str:
     return re.sub(r"[-_.]+", "-", value).casefold()
 
 
-def sha256_stream(stream: BinaryIO) -> str:
-    digest = hashlib.sha256()
+def sha256_stream(stream: BinaryIO, already_read: bytes = b"") -> str:
+    digest = hashlib.sha256(already_read)
     for block in iter(lambda: stream.read(1024 * 1024), b""):
         digest.update(block)
     return digest.hexdigest()
@@ -188,8 +227,8 @@ def decode_mtree(body: bytes) -> bytes:
 def load_providers() -> list[str]:
     provider_file = Path(__file__).with_name("open-webui-system-providers.txt")
     providers = provider_file.read_text(encoding="utf-8").splitlines()
-    if len(providers) != 21 or providers != sorted(set(providers)):
-        raise InspectionError("system-provider list is not the audited 21-name set")
+    if len(providers) != 20 or providers != sorted(set(providers)):
+        raise InspectionError("system-provider list is not the audited 20-name set")
     if set(providers) != set(PROVIDER_ROOTS):
         raise InspectionError("system-provider roots do not cover the audited set")
     return providers
@@ -219,6 +258,27 @@ def provider_for_dist_info(root: str, providers: list[str]) -> str | None:
     for provider in providers:
         if distribution == canonical_name(provider):
             return provider
+    return None
+
+
+def removed_distribution(relative: str) -> str | None:
+    """Name the removed distribution that a site-packages path belongs to."""
+    parts = PurePosixPath(relative).parts
+    metadata = re.fullmatch(
+        r"(?P<distribution>.+?)-\d.*\.(?:dist|egg)-info", parts[0]
+    )
+    if metadata is not None:
+        name = canonical_name(metadata.group("distribution"))
+        return name if name in REMOVED_ROOTS else None
+    for name, roots in REMOVED_ROOTS.items():
+        for root in roots:
+            expected = PurePosixPath(root).parts
+            found = parts[: len(expected)]
+            # The last part may be a module file, such as mmh3.cpython-314-….so.
+            if found[:-1] == expected[:-1] and (
+                found[-1] == expected[-1] or found[-1].startswith(f"{expected[-1]}.")
+            ):
+                return name
     return None
 
 
@@ -354,6 +414,8 @@ def inspect_archive(path: Path) -> dict[str, object]:
     manifest_records: list[dict[str, object]] = []
     dist_metadata: list[tuple[str, bytes]] = []
     pyodide_wheels: list[dict[str, object]] = []
+    helper_first_lines: dict[str, bytes] = {}
+    programs: list[str] = []
 
     try:
         with tarfile.open(path, "r:*") as archive:
@@ -365,16 +427,28 @@ def inspect_archive(path: Path) -> dict[str, object]:
                     extracted = archive.extractfile(member)
                     if extracted is None:
                         raise InspectionError(f"unable to read regular member: {name}")
+                    first_line = extracted.readline(512)
+                    if name in PYTHON_HELPERS:
+                        helper_first_lines[name] = first_line
+                    elif member.mode & 0o111 and (
+                        re.match(rb"#!.*python", first_line)
+                        # In the private site, only files named *.so or *.so.* may keep it.
+                        or (
+                            name.startswith(site_prefix)
+                            and not re.search(r"\.so(\.[^/]*)?$", name)
+                        )
+                    ):
+                        programs.append(name)
                     if name in {".BUILDINFO", ".PKGINFO", ".MTREE"} or (
                         name.startswith(site_prefix)
                         and name.endswith(".dist-info/METADATA")
                     ):
-                        body = extracted.read()
+                        body = first_line + extracted.read()
                         if len(body) != member.size:
                             raise InspectionError(f"short regular member: {name}")
                         content_sha256 = hashlib.sha256(body).hexdigest()
                     else:
-                        content_sha256 = sha256_stream(extracted)
+                        content_sha256 = sha256_stream(extracted, first_line)
                     record = {
                         "mode": f"{member.mode & 0o7777:04o}",
                         "owner": "root:root",
@@ -430,6 +504,19 @@ def inspect_archive(path: Path) -> dict[str, object]:
     missing_critical = sorted(set(CRITICAL_FILES) - file_records.keys())
     if missing_critical:
         raise InspectionError(f"missing critical file: {missing_critical[0]}")
+    for name in PYTHON_HELPERS:
+        if helper_first_lines[name] != PYTHON_HELPER_FIRST_LINE:
+            raise InspectionError(f"helper has an unexpected first line: {name}")
+    scripts = f"{site_prefix}bin"
+    if any(name == scripts or name.startswith(f"{scripts}/") for name in paths):
+        raise InspectionError(f"private scripts directory is present: {scripts}")
+    if programs:
+        raise InspectionError(f"unexpected executable file: {programs[0]}")
+    if any(
+        name == ABSENT_MONTY_PROGRAM or name.startswith(f"{ABSENT_MONTY_PROGRAM}/")
+        for name in paths
+    ):
+        raise InspectionError(f"path must not exist: {ABSENT_MONTY_PROGRAM}")
 
     builddir = parse_build_value(metadata_bodies[".BUILDINFO"], "builddir")
     startdir = parse_build_value(metadata_bodies[".BUILDINFO"], "startdir")
@@ -462,12 +549,16 @@ def inspect_archive(path: Path) -> dict[str, object]:
 
     distribution_violations: list[dict[str, str]] = []
     top_level_violations: list[dict[str, str]] = []
+    removed_present: set[str] = set()
     for name in paths:
         if not name.startswith(site_prefix):
             continue
         relative = name.removeprefix(site_prefix)
         if not relative or relative.startswith(PYODIDE_PREFIX):
             continue
+        removed = removed_distribution(relative)
+        if removed is not None:
+            removed_present.add(removed)
         root = PurePosixPath(relative).parts[0]
         provider = provider_for_dist_info(root, providers)
         if provider is not None:
@@ -489,6 +580,8 @@ def inspect_archive(path: Path) -> dict[str, object]:
                         distribution_violations.append(
                             {"path": name, "provider": provider}
                         )
+                if canonical_name(package_name) in REMOVED_ROOTS:
+                    removed_present.add(canonical_name(package_name))
                 break
     distribution_violations = [
         dict(items)
@@ -504,6 +597,11 @@ def inspect_archive(path: Path) -> dict[str, object]:
     ]
     if distribution_violations or top_level_violations:
         raise InspectionError("server-side externalized provider payload is present")
+    if removed_present:
+        raise InspectionError(
+            "removed distribution is present in the package payload: "
+            + ", ".join(sorted(removed_present))
+        )
 
     pyodide_wheels.sort(key=lambda item: str(item["path"]))
     provider_exceptions = []
@@ -631,6 +729,7 @@ def inspect_archive(path: Path) -> dict[str, object]:
             },
             "regular_file_bytes": regular_file_bytes,
             "regular_file_count": len(payload_file_records),
+            "removed_distributions_absent": sorted(REMOVED_ROOTS),
             "server_provider_boundary": {
                 "distribution_metadata_violations": distribution_violations,
                 "passed": True,

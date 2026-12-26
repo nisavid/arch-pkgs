@@ -1,21 +1,40 @@
 import base64
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MATERIALIZER = REPO_ROOT / "packages" / "open-webui" / "npm-offline-closure.py"
 RELEASE_MANIFEST = (
     REPO_ROOT / "packages" / "open-webui" / "npm-offline-closure-manifest.json"
 )
+FRONTEND_PATCH = (
+    REPO_ROOT / "packages" / "open-webui" / "0013-select-frontend-releases.patch"
+)
+XLSX_URL = "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+XLSX_INTEGRITY = (
+    "sha512-oLDq3jw7AcLqKWH2AhCpVTZl8mf6X2YReP+Neh0SJUzV/BdZYjth94tG5toiMB1PP"
+    "rYtxOCfaoUCkvtuH+3AJA=="
+)
+OTHER_INTEGRITY = "sha512-" + base64.b64encode(bytes(64)).decode()
+
+
+def load_materializer():
+    spec = importlib.util.spec_from_file_location("npm_offline_closure", MATERIALIZER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def network_isolation_prefix() -> list[str]:
@@ -60,40 +79,132 @@ def make_package_tarball(path: Path, name: str, version: str) -> str:
 
 
 class OpenWebUINpmOfflineClosureTests(unittest.TestCase):
-    def test_release_manifest_binds_the_exact_open_webui_011_graph(self):
+    def test_release_manifest_binds_the_exact_open_webui_0143_graph(self):
         manifest_bytes = RELEASE_MANIFEST.read_bytes()
         manifest = json.loads(manifest_bytes)
 
         self.assertEqual(
             hashlib.sha256(manifest_bytes).hexdigest(),
-            "11d3edcf787dc09034a1d36fe6e9e47b8c75175e6b3c68f89a9e030a5e63a7ea",
+            "830df4e2d33fc7386a24328603c80d421060cd23834cf9ef8210fd81a5c2be74",
         )
         self.assertEqual(
             manifest["lockfile_sha256"],
-            "377444ce2229a8a2d047414bf9010da8a1c0ab2f0de11991e9ca4992e615aff3",
+            "3a65ae441ea63539b78ff34b3dfee21ad187760eca0e5f92b05343464b199e3d",
         )
         self.assertEqual(
-            manifest["project"], {"name": "open-webui", "version": "0.11.4"}
+            manifest["project"], {"name": "open-webui", "version": "0.14.3"}
         )
-        self.assertEqual(manifest["package_record_count"], 1273)
-        self.assertEqual(manifest["unique_tarball_count"], 1231)
+        self.assertEqual(manifest["package_record_count"], 1312)
+        self.assertEqual(manifest["unique_tarball_count"], 1268)
         self.assertEqual(
-            sum(entry["size"] for entry in manifest["tarballs"]), 887017231
+            sum(entry["size"] for entry in manifest["tarballs"]), 906184248
         )
         self.assertEqual(
             sum(len(entry["lock_paths"]) for entry in manifest["tarballs"]),
-            1273,
+            1312,
         )
         urls = [entry["url"] for entry in manifest["tarballs"]]
         self.assertEqual(urls, sorted(set(urls)))
-        self.assertTrue(
-            all(url.startswith("https://registry.npmjs.org/") for url in urls)
+        self.assertEqual(
+            [url for url in urls if not url.startswith("https://registry.npmjs.org/")],
+            [XLSX_URL],
         )
         self.assertTrue(
             all(
                 entry["integrity"].startswith("sha512-")
                 for entry in manifest["tarballs"]
             )
+        )
+
+    def test_only_the_exact_xlsx_tarball_may_come_from_outside_the_registry(self):
+        closure = load_materializer()
+
+        def plan(url, integrity):
+            with tempfile.TemporaryDirectory() as directory:
+                lock_path = Path(directory) / "package-lock.json"
+                lock_path.write_text(
+                    json.dumps(
+                        {
+                            "lockfileVersion": 3,
+                            "packages": {
+                                "": {"name": "fixture-app", "version": "1.0.0"},
+                                "node_modules/xlsx": {
+                                    "resolved": url,
+                                    "integrity": integrity,
+                                },
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return closure.derive_plan(lock_path, False)
+
+        tarball = plan(XLSX_URL, XLSX_INTEGRITY)["tarballs"][0]
+        self.assertEqual(
+            (tarball["url"], tarball["integrity"]), (XLSX_URL, XLSX_INTEGRITY)
+        )
+        for case, url, integrity in (
+            (
+                "another file on the host",
+                "https://cdn.sheetjs.com/xlsx-0.20.2/xlsx-0.20.2.tgz",
+                XLSX_INTEGRITY,
+            ),
+            (
+                "another host",
+                XLSX_URL.replace("cdn.sheetjs.com", "cdn.example.com"),
+                XLSX_INTEGRITY,
+            ),
+            ("another integrity value", XLSX_URL, OTHER_INTEGRITY),
+        ):
+            with (
+                self.subTest(case),
+                self.assertRaisesRegex(
+                    closure.ClosureError, "outside the registry boundary"
+                ),
+            ):
+                plan(url, integrity)
+
+    def test_a_download_redirected_to_the_xlsx_url_is_refused(self):
+        closure = load_materializer()
+        entry = {
+            "url": "https://registry.npmjs.org/fixture/-/fixture-1.0.0.tgz",
+            "integrity": OTHER_INTEGRITY,
+            "sha512": "00" * 64,
+        }
+        response = mock.MagicMock()
+        response.__enter__.return_value.geturl.return_value = XLSX_URL
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(closure.urllib.request, "urlopen", return_value=response),
+            self.assertRaisesRegex(
+                closure.ClosureError, "outside the registry boundary"
+            ),
+        ):
+            closure.download_entry(entry, Path(directory), False)
+
+    def test_frontend_patch_moves_only_the_selected_packages(self):
+        changed = {"+": {}, "-": {}}
+        for line in FRONTEND_PATCH.read_text(encoding="utf-8").splitlines():
+            match = re.fullmatch(r'([+-])\s+"resolved": "(\S+)",', line)
+            if match:
+                name, version = re.search(
+                    r"/([^/]+)-(\d+\.\d+\.\d+)\.tgz$", match[2]
+                ).groups()
+                changed[match[1]][name] = version
+        self.assertEqual(
+            changed["+"],
+            {
+                "dompurify": "3.5.0",
+                "es-toolkit": "1.53.1",
+                "katex": "0.18.2",
+                "mammoth": "1.12.3",
+                "xlsx": "0.20.3",
+            },
+        )
+        # xlsx 0.20.3 has no dependencies; only 0.18.5 needed these seven.
+        self.assertEqual(
+            set(changed["-"]) - set(changed["+"]),
+            {"adler-32", "cfb", "codepage", "frac", "ssf", "wmf", "word"},
         )
 
     def test_materializer_binds_every_lock_record_to_an_integrity_checked_tarball(self):

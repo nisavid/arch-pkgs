@@ -1,8 +1,8 @@
 # Contributor: diplomat
 
 pkgname=open-webui
-pkgver=0.11.4
-pkgrel=5
+pkgver=0.14.3
+pkgrel=1
 pkgdesc="Self-hosted AI web interface for Ollama and OpenAI-compatible APIs"
 arch=('x86_64')
 url="https://github.com/open-webui/open-webui"
@@ -55,16 +55,18 @@ conflicts=('open-webui-git' 'open-webui-no-venv')
 options=(!strip !debug)
 _pyver=3.14
 _source_root="open_webui-${pkgver}"
-_pyodide_manifest_sha256=0ab15d00cda8a7dca4499d11960ea4532db5827ad5f55975c1062f6434cfbe9a
+_pyodide_manifest_sha256=198658434ac1bcdcb3e5b404328e217caeaa71ea5abdc09e30ba2df126aea0e2
 # Build-input releases: the Python closure's tag ends in the first 8 hex of
 # its lock's sha256, so a new lock gets a new release.
-_npm_closure_release=open-webui-0.11.4-offline-closures-v1
-_python_closure_release=open-webui-0.11.4-python-closure-185b40a6
+_npm_closure_release=open-webui-0.14.3-offline-closures-v2
+_python_closure_release=open-webui-0.14.3-python-closure-9106b5e2
 source=(
-  "open_webui-${pkgver}.tar.gz::https://files.pythonhosted.org/packages/57/f0/5d17412331055e9c188ff9d02ff9e3a86f631ce36839875e3454219a2d83/open_webui-${pkgver}.tar.gz"
-  "open_webui-${pkgver}-py3-none-any.whl::https://files.pythonhosted.org/packages/ca/8d/051d8145b88cb3f97f9e165feaa4a266aa46f4f5f2df67affb0e72ba8066/open_webui-${pkgver}-py3-none-any.whl"
+  "open_webui-${pkgver}.tar.gz::https://files.pythonhosted.org/packages/e5/24/2ae900d1b00f5ebef49c9565c1205a98ad2841173832cc240a91cfe11881/open_webui-${pkgver}.tar.gz"
+  "open_webui-${pkgver}-py3-none-any.whl::https://files.pythonhosted.org/packages/06/c0/fdead379a6be2bb2a9b3af4ac1d6486e58af909b8194a9882960750020e8/open_webui-${pkgver}-py3-none-any.whl"
   "open-webui-npm-offline-closure-${pkgver}.tar.zst::https://github.com/nisavid/arch-pkgs/releases/download/${_npm_closure_release}/open-webui-npm-offline-closure-${pkgver}.tar.zst"
   "open-webui-python-offline-closure-${pkgver}-cp314-x86_64.tar.zst::https://github.com/nisavid/arch-pkgs/releases/download/${_python_closure_release}/open-webui-python-offline-closure-${pkgver}-cp314-x86_64.tar.zst"
+  # The data of Open WebUI's default tokenizer. It is in neither closure archive.
+  'https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken'
   '0001-support-python-3.14.patch'
   '0002-use-system-ml-stack.patch'
   '0003-build-frozen-frontend.patch'
@@ -77,7 +79,10 @@ source=(
   '0010-isolate-explicit-redis-trust.patch'
   '0011-require-admin-bootstrap.patch'
   '0012-bind-url-collections-to-owner.patch'
+  '0013-select-frontend-releases.patch'
+  '0015-copy-only-attached-files.patch'
   'open-webui-service-tls.py'
+  'open-webui-sitecustomize.py'
   'open-webui-rag-gate.py'
   'open-webui-session-epoch-ledger.py'
   'open-webui-private-requirements.lock'
@@ -103,42 +108,46 @@ noextract=(
   "open-webui-npm-offline-closure-${pkgver}.tar.zst"
   "open-webui-python-offline-closure-${pkgver}-cp314-x86_64.tar.zst"
 )
-sha256sums=('1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0'
-            'e4c2b02607ae984ec8ec08f3f9e02a8de06b1226af0f2df37fe2fab7f9d52523'
-            '617abc7d60da12f080faa690de989fff38eb4cd40b519256cce35a48086b9438'
-            '65b62d21888830ae6d25a3077626b9e1a3faca2aaa192ebe2a468a86bc40e704'
-            'bc92c334d706d6ad3ca756c94a51e996de0b3f59097c1101890fd021dc366840'
-            'fc2af8a3f7c9ab6b3b8d7a2c17be93087520d2cd8241607a3e073334ffa8d8ea'
-            '26ee2b1d4a50d652c2bc68058aaacb93fd90ff584b669e896e2e56a6242a5dfd'
-            '393d4deba0afa5187eb4a0b835fe741a7f46c987f04a5c40041bb018c7731fa2'
-            'bcfa997c7db1020a554e5d84e36d6f70c52a8470612c68ac72e98701d84f46dd'
-            'd587e3b193c80f27bdfbc32ff14c36adce3e9d8c287641311a5fbb7e3d046672'
+sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
+            '3ac23e4b582f73fafa2ad3c91a1798ede29821b1531b893c46ed701b0289a2d6'
+            '165f4d50aeb6734cb2bf68ba9cd78df665b980484c655d7e93e961ade0f5e81d'
+            '4e7682620512a42a66c2359e65147105d5dbe0d47ddb556c8887a1011a71718d'
+            '223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7'
+            '999b46aaaccd834400784274058b82e4580f86c332db2671893f1b6461aa78d8'
+            '93ea39fb31845171c5e033f7b165775f973df37c01c4f221a90e972e4ec4dcea'
+            'dac539913f88d0d86b6b40bd9fdf1db09fc982911f269c5825f1eb35749206e5'
+            'f8edc3ac9f00ae5fd69c29732d3724a7bcd57875425d3722104071d888bfbc8c'
+            '2bdae076fe7f3811b6f76d42e37e93c3890ad472f4c72c38306bfe93efa20310'
+            '288e86e62bed2ceebef0423afde2054387c000a5b05be68a97220e1ea622d2ce'
             '519cee47d450a4395dcff5e88f0bc425c2d2d7ee6b163b4a67d21af20745dce3'
             '4f307f5629d085dcd64d5d586e44d53130d5aa7dae0584564e645336de949869'
             '8f344b683c8f2ed7e321bd75e68d08981454339a7fd68fb82a06d79564f06bbb'
             '3ddb57e79a9d7e81933c03cf91cf8fd708dbf65e2ba2865a3f091dcbbc0f19a8'
             '31f69066527e31df336e1e37a19e79828f6edda6f835cf8c3bf535f771cc64a5'
             'd1c7c3ca8a2cf4797303e7d16838d439bc357bc0cd769436320019445f94f286'
+            'b0cccaa7e250d916ed734fafad4db0d46c38a67c46ab9107f9bdc5f33be1b24e'
+            '4ae3801c581be84d9fbef39b464b69e8703d0c17be01ee8095679018dfb14e01'
             'ce7a27f9d7ba521215aa6e7acee115b099e5734d3cecfbb7ffac04a56f210608'
-            '8a4118830686d9a0a5e8aa2828a560f0374ad063eb81d7483df3417ae4dcc74f'
-            '953bf54b5f3c40707e3dc8ddd18f9f53c2c778e14a01d62f3cb5d9e1e7725111'
-            '185b40a6792677c8ece3315945de9b2480afa09bada9ce9ccc2d7890d97ae1c3'
-            '77dc4dd1a162b1ca92eef342dee12b32db4af00e4e2e667eec06db9e4cb208c5'
-            'fdf91cf245d0f5050229b5ea8ef4067c997f79f012e06a16b18e740981b395a3'
-            '43365182d069b71869210247566bb5f3c6b0bbe42c540436bcbcaa9539cd085b'
-            'a27f089b99a0571d4b9016b5ba7a59d33b8dd7748f165eb81458f676c75298b6'
-            '2cb3eeaf08cf90f4db33c956ae1adaefe0b070ef0b674e426b34b913ae61778d'
-            '6ec9842298a39f2113d7f248e39eea6eb08c27a745dd33414b2d3299c6e7399c'
-            '11d3edcf787dc09034a1d36fe6e9e47b8c75175e6b3c68f89a9e030a5e63a7ea'
-            '5eb2c92e8724a4db061f8965c71818542e9c79eb66c4239e0a73e9f08743fbf6'
-            'ca823fed88fc10825f3953797a5aed705e58a586a45251c61a0662274e391f72'
+            '021ed4fe8cccfd512be80f81b82b1cd77c0470ad77c2077f4ec08afeb03f257d'
+            '02250de65051c4211502326b2c9b7e1d440922b71328ba885a26a49631f8d8a5'
+            '6745dbc61a0900aaab28f9d6eeaf1be6ff87d436472e17cdbd2821193ccb2d52'
+            '9106b5e27ed458cba9412bbee2b44167952442ca8fba80a24228a12215b550bc'
+            'c32df891ac78aa52e3f8fde0039c8bed15e0f1be04c50ec758d50915b8b8a845'
+            '70eaab6c4c32a05697540334ace0bc6143ff0b6128f83cdb961fc58d45f7da68'
+            'c4c3159213ff976ecbdb2a0104202fb7fef60356c6ff4599ebdff56bad9d4ce1'
+            '3e1e1d9902538381737dca6a43f7bc781872b4a24fe3eec25c846ccf65d93c86'
+            'f057bc3c5a0e3f18be4b685038fe493ac8b63df4ba9ca257d3f8417661d4564d'
+            '5d144dd7ee33b0d0dab7c317aa40bc7523250376329b634ead7c3e98001d68b8'
+            '830df4e2d33fc7386a24328603c80d421060cd23834cf9ef8210fd81a5c2be74'
+            '5ac64e7824c715466556e9aa0e0cf59c3e403cbf9c1894a7b7ac9f7376f6f8eb'
+            '2c758404727c1d2f4c03977c335e9e9b23c505dc1634d53a25c643446b1b3806'
             'c07f9ba10212859e2db09b0904c681375181f368aeabde8f8dc1379fa3b674dc'
             '18f8113ca4d8cdfec13500a1b53be4c154bccad89c31662c5be819e42924a2aa'
             '31ed0333e8688cc30862927d24ac0b4b81561c25b75928576bc1c4bff6bef7bf'
             '8e110af7e0d813a9d72639cf64dfd0e8892f8917d632524ad17a593d73a46c1c'
-            '3f458a27a1adb60214a0ea86254099c70a49f8873aed2254aef2ce7978133b9b'
-            'a8364cdd6e92d61bef01d9383517dcab0bdefad9105ac0e94375ff67bcc06885'
-            'e433a32a24524bc4d56e2803eed895f304c3fd2fd12a49f3d63b454e0ad3b281')
+            'c32d9a59713b9758cfcd9e91c1fa0dddb8aa1b3b655aad6fed38e345ca36a64d'
+            'd66dd652e95c38ecd21a2b0489eabcf2cde6581dd053157c74f97c414eb8923f'
+            'a96e3d1e63f9fceff599ad6ee71ea2629ff681195da7cf7e974f69e5b30d98fa')
 
 prepare() {
   cd "${_source_root}"
@@ -156,6 +165,8 @@ prepare() {
   rm -rf "${srcdir}/open-webui-python-offline-closure"
   bsdtar -xf "${_python_closure}" -C "${srcdir}"
 
+  # The closure and `npm ci` follow the patched lock.
+  patch --fuzz=0 -Np1 -i "${srcdir}/0013-select-frontend-releases.patch"
   rm -rf "${srcdir}/npm-cache"
   python "${srcdir}/npm-offline-closure.py" seed \
     --lock package-lock.json \
@@ -171,6 +182,7 @@ prepare() {
     backend/open_webui/retrieval/rag_gate.py
   patch --fuzz=0 -Np1 -i "${srcdir}/0005-require-qualified-reranking.patch"
   patch --fuzz=0 -d backend -Np1 -i "${srcdir}/0006-enforce-session-epoch.patch"
+  patch --fuzz=0 -Np1 -i "${srcdir}/0015-copy-only-attached-files.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0007-keep-rag-credentials-external.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0008-page-qdrant-scroll.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0009-authenticate-service-peers.patch"
@@ -193,8 +205,8 @@ prepare() {
       sha256sum "${_file}"
     done | sha256sum | awk '{ print $1 }'
   )
-  [[ ${_count} == 63 ]]
-  [[ ${_bytes} == 60397700 ]]
+  [[ ${_count} == 61 ]]
+  [[ ${_bytes} == 62536252 ]]
   [[ ${_manifest} == "${_pyodide_manifest_sha256}" ]]
 
   rm -rf static/pyodide
@@ -206,14 +218,17 @@ build() {
 
   unset -f module ml 2>/dev/null || true
   unset 'BASH_FUNC_module%%' 'BASH_FUNC_ml%%' 2>/dev/null || true
-  export APP_BUILD_HASH="v${pkgver}"
   export CCACHE_DISABLE=1
   export CYPRESS_CACHE_FOLDER="${srcdir}/cypress-cache"
   export CYPRESS_INSTALL_BINARY=0
-  export NODE_OPTIONS="--max_old_space_size=4096"
+  # The limit upstream's build script sets. hatch_build.py adds its own unless it
+  # finds this spelling, with dashes.
+  export NODE_OPTIONS="--max-old-space-size=12288"
   export HOME="${srcdir}/build-home"
   export NPM_CONFIG_CACHE="${srcdir}/npm-cache"
   export NPM_CONFIG_OFFLINE=true
+  # Lets package.json name xlsx by its URL. Offline, npm takes it from the cache.
+  export NPM_CONFIG_ALLOW_REMOTE=root
   export NPM_CONFIG_UPDATE_NOTIFIER=false
   export ONNXRUNTIME_NODE_INSTALL_CUDA=skip
   export SHARP_IGNORE_GLOBAL_LIBVIPS=1
@@ -238,6 +253,8 @@ package() {
   install -Dm600 "${srcdir}/open-webui.env" "${pkgdir}/etc/open-webui/open-webui.env"
   install -Dm644 "${srcdir}/household.env.example" \
     "${pkgdir}/usr/share/open-webui/household.env.example"
+  install -Dm644 "${srcdir}/cl100k_base.tiktoken" \
+    "${pkgdir}/usr/share/open-webui/cl100k_base.tiktoken"
   install -Dm644 "${srcdir}/open-webui.service" \
     "${pkgdir}/usr/lib/systemd/system/open-webui.service"
   install -Dm644 "${srcdir}/open-webui-tailnet.service" \
@@ -250,6 +267,7 @@ package() {
   local _site="${pkgdir}/opt/open-webui/lib/python${_pyver}/site-packages"
   install -d "${_site}"
   install -Dm644 "${srcdir}/open-webui-service-tls.py" "${_site}/open_webui_service_tls.py"
+  install -Dm644 "${srcdir}/open-webui-sitecustomize.py" "${_site}/sitecustomize.py"
   CCACHE_DISABLE=1 \
     UV_CACHE_DIR="${srcdir}/uv-cache" \
     UV_PYTHON_INSTALL_DIR="${srcdir}/uv-python" \
@@ -280,10 +298,9 @@ package() {
   rm -f "${_site}/open_webui-${pkgver}.dist-info/direct_url.json"
   rm -f "${_site}/.lock"
   find "${_site}" -type f -name uv_cache.json -delete
-  if [[ -d "${_site}/bin" ]]; then
-    find "${_site}/bin" -type f \
-      -exec sed -i '1s|^#!.*/\.venv/bin/python3$|#!/usr/bin/python|' {} +
-  fi
+  # The package's only programs are the launcher and the two helpers.
+  rm -rf "${_site}/bin"
+  find "${_site}" -type f -perm /111 ! -name '*.so' ! -name '*.so.*' -exec chmod a-x {} +
   install -Dm644 package.json \
     "${pkgdir}/opt/open-webui/lib/python${_pyver}/package.json"
   install -Dm644 package.json "${_site}/open_webui/package.json"

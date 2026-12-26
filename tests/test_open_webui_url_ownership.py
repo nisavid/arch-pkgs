@@ -15,7 +15,7 @@ from types import SimpleNamespace as NS
 from urllib.parse import urlsplit
 from unittest.mock import AsyncMock
 
-from tests.open_webui_household_source_fixture import materialize_exact_open_webui_source
+from tests.open_webui_household_source_fixture import RAG_PATCH_0_11_4, materialize_exact_open_webui_source
 from tests.test_open_webui_qdrant_paging import AnyModels, PRISTINE_CLIENTS, filter_matches
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -151,7 +151,7 @@ class URLCollectionOwnershipTests(unittest.IsolatedAsyncioTestCase):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(fixture, target)
         # Apply the preceding package patches that touch these exact files.
-        for patch in ('0005-require-qualified-reranking.patch',
+        for patch in (RAG_PATCH_0_11_4,
                       '0007-keep-rag-credentials-external.patch', '0008-page-qdrant-scroll.patch',
                       '0009-authenticate-service-peers.patch'):
             subprocess.run(['git', 'apply', '--include='+ROUTER, '--include='+UTILS,
