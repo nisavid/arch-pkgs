@@ -4,8 +4,8 @@ Disposable Arch package candidate for Open WebUI 0.14.3-1 and the fresh househol
 native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the sources,
-the private lock, the offline closures, and patches 0001–0005 and 0013. Patches
-0006–0012 still target 0.11.4, so `prepare()` stops at 0006 until they are redone.
+the private lock, the offline closures, and patches 0001–0006 and 0013. The next
+patch that `prepare()` applies, 0007, has not been redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -384,17 +384,49 @@ Initialize epoch zero once before the first service start:
 sudo /usr/lib/open-webui/open-webui-session-epoch-ledger initialize
 ```
 
-Ordinary starts only read the current value. Before any whole-runtime restore,
-reserve the next value before touching Open WebUI, SQLite, Valkey, Qdrant, or
-credential state:
+Ordinary starts only read the current value. For a whole-runtime restore, stop
+the service and reserve the next epoch before you restore SQLite, Valkey,
+Qdrant, or credential state:
 
 ```bash
+sudo systemctl stop open-webui.service
 sudo /usr/lib/open-webui/open-webui-session-epoch-ledger reserve
 ```
+
+Restore everything, and then start the service. If the service ran before the
+restore was complete, stop it after the restore, reserve another epoch, and
+start it again. Without these steps, sessions from before the restore can stay
+valid.
 
 The restore receipt must bind the reserved epoch. A missing, malformed,
 non-forward, or reconstructed-without-complete-evidence ledger is a deployment
 failure; do not silently reset it.
+
+The epoch covers sign-in sessions, sign-ins waiting for a second factor, and
+second-factor reset tickets. A restore returns everything else in the database
+to its state at backup time, including passwords, second-factor settings,
+connections, and stored links such as channel webhooks, published calendar
+links, and automation webhooks. Afterward, check anything you had changed or
+removed since the backup.
+
+After a restore, a coding-agent conversation from before it cannot be resumed.
+The next message in that chat starts a new one, and approvals that were still
+pending are refused.
+
+A timer that was waiting or running when the backup was made can run after a
+restore once it is due, even if it has since run or been canceled.
+
+After a restore, issue a new reset ticket to anyone who was still waiting to
+use one.
+
+To reset someone's second factor, run `open-webui mfa reset` as the service's
+user, with the service's settings and credentials. Run it while the service is
+running, and not between reserving an epoch and starting the service again. The
+service accepts a reset ticket only from its own epoch, so a ticket made at
+another one must be replaced.
+
+API keys are refused even when the administrator setting that enables them is
+on.
 
 ## Closed-Route Administrator Commissioning
 

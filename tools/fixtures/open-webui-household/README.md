@@ -12,8 +12,9 @@ repository. The two are under different licences.
 - the `open-webui-0.11.0-pristine-*`, `open-webui-0.11.4-pristine-*`, and
   `open-webui-0.14.3-pristine-*` files, including the contents of the archives;
   and
-- the upstream lines quoted in `0001-open-webui-0.11-measurement-uds.patch` and
-  `0005-require-qualified-reranking-0.11.4.patch`.
+- the upstream lines quoted in `0001-open-webui-0.11-measurement-uds.patch`,
+  `0005-require-qualified-reranking-0.11.4.patch`, and
+  `0006-enforce-session-epoch-0.11.4.patch`.
 
 An archive that carries its own licence files is covered by those files, not by
 the copies here.
@@ -25,6 +26,7 @@ These are under the [MIT licence](../../../LICENSE) at the repository root:
 - `provider.py`;
 - `open-webui-0.11.0-session-epoch.py`;
 - `open-webui-0.11.4-rag-gate.py`;
-- the lines that `0001-open-webui-0.11-measurement-uds.patch` and
-  `0005-require-qualified-reranking-0.11.4.patch` add; and
+- the lines that `0001-open-webui-0.11-measurement-uds.patch`,
+  `0005-require-qualified-reranking-0.11.4.patch`, and
+  `0006-enforce-session-epoch-0.11.4.patch` add; and
 - this README.

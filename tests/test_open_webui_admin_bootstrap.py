@@ -22,6 +22,7 @@ from unittest import mock
 
 from tests.open_webui_household_source_fixture import (
     RAG_PATCH_0_11_4,
+    SESSION_EPOCH_PATCH_0_11_4,
     materialize_exact_open_webui_source,
 )
 
@@ -255,7 +256,7 @@ class AdminBootstrapSourceTests(unittest.TestCase):
         cls.patch_results = []
         for name, cwd in (
             (RAG_PATCH_0_11_4, cls.source),
-            ("0006-enforce-session-epoch.patch", cls.source / "backend"),
+            (SESSION_EPOCH_PATCH_0_11_4, cls.source / "backend"),
             ("0007-keep-rag-credentials-external.patch", cls.source),
             (PATCH.name, cls.source),
         ):

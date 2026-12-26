@@ -16,12 +16,13 @@ from unittest import mock
 from tests.open_webui_household_source_fixture import (
     RAG_GATE_0_11_4,
     RAG_PATCH_0_11_4,
+    SESSION_EPOCH_PATCH_0_11_4,
     materialize_exact_open_webui_source,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_DIR = REPO_ROOT / "packages" / "open-webui"
-PATCH_0006 = PACKAGE_DIR / "0006-enforce-session-epoch.patch"
+PATCH_0006 = SESSION_EPOCH_PATCH_0_11_4
 PATCH_0007 = PACKAGE_DIR / "0007-keep-rag-credentials-external.patch"
 
 OPEN_WEBUI_COMMIT = "8bd8b4fac5e059578ac0c74b3c18d11139f88b7d"

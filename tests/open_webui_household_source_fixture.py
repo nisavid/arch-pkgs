@@ -64,10 +64,11 @@ SOURCE_BUNDLES = {
         ),
     ),
 }
-# Patches 0006 to 0012 still target 0.11.4, so their tests compose them with
-# the forms that 0005 and its gate module had there.
+# Patches 0007 to 0012 still target 0.11.4, so their tests compose them with
+# the forms that 0005, its gate module, and 0006 had there.
 RAG_PATCH_0_11_4 = FIXTURE_ROOT / "0005-require-qualified-reranking-0.11.4.patch"
 RAG_GATE_0_11_4 = FIXTURE_ROOT / "open-webui-0.11.4-rag-gate.py"
+SESSION_EPOCH_PATCH_0_11_4 = FIXTURE_ROOT / "0006-enforce-session-epoch-0.11.4.patch"
 
 
 def materialize_exact_open_webui_source(
