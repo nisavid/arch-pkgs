@@ -1,0 +1,23 @@
+# Copy to a connected computer only the files that count as attached.
+# Open WebUI commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
+# Open WebUI 0.14.3 sdist SHA-256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89
+# Applies after 0005, whose get_attached_items it calls.
+# Rule: before a coding-agent turn, the runner copies to the turn's connected computer the items that get_attached_items counts as attached in the chat and that carry an id, each file once. That holds for the files of the user's message, and for the request's list that the runner uses when the message has none. An item that a request picked up from a folder, the model's knowledge, a web search, or a filter is left out, and leaving it out does not fail the turn. A file kept on the connected computer keeps its path.
+# Unchanged: the turn fails when an attached item that carries an id cannot be copied, and only the requesting user's own file can be copied. An attached item without an id, such as a web page, is skipped without an error. The copy does not consult the reranker gate or the whole-file budget.
+# tests/test_open_webui_machine_copy.py covers this behavior.
+
+diff --git a/backend/open_webui/utils/agents/runner.py b/backend/open_webui/utils/agents/runner.py
+--- a/backend/open_webui/utils/agents/runner.py
++++ b/backend/open_webui/utils/agents/runner.py
+@@ -177,7 +177,10 @@
+         raise ValueError('Agent working directory is unavailable')
+     output.state['cwd'] = cwd
+     files = copy.deepcopy((metadata.get('user_message') or {}).get('files') or form_data.get('files') or [])
+-    uploads = [f for f in files if f.get('type') != 'filesystem' and f.get('id')]
++    # Copy what counts as attached in this chat, each file once. A machine's own file keeps its path, below.
++    from open_webui.retrieval.utils import get_attached_items
++
++    uploads = list({f['id']: f for f in await get_attached_items(files, metadata['chat_id']) if f.get('id')}.values())
+     await upload_files_to_machine(request, user, uploads, metadata, {})
+     if any(f.get('machine_error') for f in uploads):
+         raise ValueError('An attachment could not be uploaded to the agent environment')

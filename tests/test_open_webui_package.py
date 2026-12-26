@@ -283,7 +283,12 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertIn("open-webui-private-requirements.lock", recipe)
         self.assertIn('python "${srcdir}/verify-open-webui-private-lock.py"', recipe)
         self.assertNotIn("'SKIP'", recipe)
-        self.assertEqual(recipe.count("patch --fuzz=0"), 13)
+        self.assertEqual(recipe.count("patch --fuzz=0"), 14)
+        self.assertIn(
+            '-i "${srcdir}/0006-enforce-session-epoch.patch"\n'
+            '  patch --fuzz=0 -Np1 -i "${srcdir}/0015-copy-only-attached-files.patch"\n',
+            recipe,
+        )
         for provenance_asset in (
             "open-webui-private-constraints.txt",
             "open-webui-system-providers.txt",
@@ -302,6 +307,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             "0011-require-admin-bootstrap.patch",
             "0012-bind-url-collections-to-owner.patch",
             "0013-select-frontend-releases.patch",
+            "0015-copy-only-attached-files.patch",
             "open-webui-service-tls.py",
             "open-webui-rag-gate.py",
             "open-webui-session-epoch-ledger.py",

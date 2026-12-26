@@ -132,14 +132,18 @@ class _StubConstant(str):
 
 
 class _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    def __init__(self, backend: Path, stubbed: frozenset):
+    def __init__(self, backend: Path, stubbed: frozenset, real: tuple):
         self.backend = backend
         self.stubbed = stubbed
+        self.real = real
 
     def find_spec(self, name, _path=None, _target=None):
-        if name in REAL_MODULES:
+        if name in self.real:
+            source = self.backend / name.replace(".", "/")
+            # A package runs its own __init__; the modules inside it are found here too.
             return importlib.util.spec_from_file_location(
-                name, self.backend / (name.replace(".", "/") + ".py")
+                name,
+                source / "__init__.py" if source.is_dir() else source.with_suffix(".py"),
             )
         if name.partition(".")[0] in self.stubbed:
             return importlib.machinery.ModuleSpec(name, self, is_package=True)
@@ -233,12 +237,15 @@ class PatchedOpenWebUI:
     does the real tiktoken.
     """
 
+    # The modules that run as they are. A subclass may name more.
+    real_modules = REAL_MODULES
+
     def __init__(self, private_site: Path | None = None):
         self.temporary = None
         self.stubbed = STUBBED_PACKAGES - ({"tiktoken"} if private_site else set())
         try:
             backend = private_site or self._patched_backend()
-            self._finder = _Finder(backend, self.stubbed)
+            self._finder = _Finder(backend, self.stubbed, self.real_modules)
             self._replaced = {
                 name: sys.modules.pop(name)
                 for name in list(sys.modules)
@@ -249,7 +256,7 @@ class PatchedOpenWebUI:
             try:
                 self._supply_real_values()
                 self.modules = {
-                    name: importlib.import_module(name) for name in REAL_MODULES
+                    name: importlib.import_module(name) for name in self.real_modules
                 }
             except BaseException:
                 self._uninstall()

@@ -3,9 +3,10 @@
 Disposable Arch package candidate for Open WebUI 0.14.3-1 and the fresh household
 native-RAG boundary.
 
-**This recipe does not build yet.** The 0.14.3 re-baseline has moved the sources,
-the private lock, the offline closures, and patches 0001–0006 and 0013. The next
-patch that `prepare()` applies, 0007, has not been redone.
+**This recipe does not build yet.** The 0.14.3 re-baseline has moved the
+sources, the private lock, the offline closures, and patches 0001–0006 and
+0013, and has added 0015. The next patch that `prepare()` applies, 0007, has
+not been redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -124,13 +125,15 @@ not replace the integrated acceptance and promotion gates above.
   `kb_exec`, and `manage_artifact`) run only while the gate is qualified. The
   reranker scores search results, so it does not score what these tools return.
 - A chat with a refused item is refused with the gate's 503 detail, whole, and
-  the model is not asked: a direct API request gets HTTP 503, and a browser
-  chat, whose request returns at once, shows the detail as the reply's error. A
-  refused builtin tool returns the same detail as a tool error before it reads
-  anything. The gate wraps every builtin tool where Open WebUI builds its tool
-  list, which chats, automations, and the MCP route share, and a builtin tool
-  that the package does not list is always refused. Ordinary chat works in every
-  state.
+  gets no answer from the model: a direct API request gets HTTP 503, and a
+  browser chat, whose request returns at once, shows the detail as the reply's
+  error. With Open WebUI's legacy function calling, a tool or image generation
+  may already have run before the refusal, and what it did stays done, such as
+  a result saved on a connected computer. A refused builtin tool returns the
+  same detail as a tool error before it reads anything. The gate wraps every
+  builtin tool where Open WebUI builds its tool list, which chats,
+  automations, and the MCP route share, and a builtin tool that the package
+  does not list is always refused. Ordinary chat works in every state.
 - Notes, chats, and canvases that a user attaches or reaches through their
   tools stay outside the gate, and so do memories, images, and audio and video
   that the model takes as they are. A note attached as knowledge to the chat's
@@ -161,6 +164,18 @@ not replace the integrated acceptance and promotion gates above.
     whole.
   - Context compaction stays off. If it is turned on, Open WebUI caps the same
     threshold at its own limit, and the gate does not.
+- In a coding-agent chat, the files you attached to the chat are copied whole
+  to the connected computer that the chat uses. Files that Open WebUI adds by
+  itself, from a folder, the model's knowledge, or a web search, are not
+  copied. Only your own files can be copied. If an attached file belongs to
+  someone else, or if you attached a knowledge base, folder, note, or another
+  chat, the turn stops with an error. If you attach a web page or a YouTube
+  link, the coding agent does not receive it, and no error says so. The copy
+  does not wait for the reranker, and the size limit for whole files does not
+  apply to it. The gate governs what leaves Open WebUI's document store. It
+  does not govern what is already on a connected computer, such as a file
+  uploaded straight to it, a file copied there earlier, or a tool result saved
+  there.
 - When a search of any collection fails, such as on a failed embedding, a
   failed Qdrant search, or a failed prefetch of the collection for hybrid
   search, the request fails with the same 503 detail instead of falling back

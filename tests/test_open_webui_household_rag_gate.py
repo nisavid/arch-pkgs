@@ -83,9 +83,12 @@ def words(count, name="word"):
 class RAGGateTestCase(unittest.TestCase):
     """The patched modules over an in-memory chat, file store, and provider."""
 
+    # The patched tree. A subclass may name one with more patches applied.
+    OPEN_WEBUI = PatchedOpenWebUI
+
     @classmethod
     def setUpClass(cls):
-        cls.webui = PatchedOpenWebUI()
+        cls.webui = cls.OPEN_WEBUI()
         cls.addClassCleanup(cls.webui.close)
         cls.gate = cls.webui["retrieval.rag_gate"]
         cls.utils = cls.webui["retrieval.utils"]
