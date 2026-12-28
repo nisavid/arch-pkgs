@@ -288,12 +288,13 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertIn("open-webui-private-requirements.lock", recipe)
         self.assertIn('python "${srcdir}/verify-open-webui-private-lock.py"', recipe)
         self.assertNotIn("'SKIP'", recipe)
-        self.assertEqual(recipe.count("patch --fuzz=0"), 16)
+        self.assertEqual(recipe.count("patch --fuzz=0"), 17)
         self.assertIn(
             '-i "${srcdir}/0006-enforce-session-epoch.patch"\n'
             '  patch --fuzz=0 -Np1 -i "${srcdir}/0015-copy-only-attached-files.patch"\n'
             '  patch --fuzz=0 -Np1 -i "${srcdir}/0014-refuse-local-machines.patch"\n'
             '  patch --fuzz=0 -Np1 -i "${srcdir}/0016-sandbox-html-files.patch"\n'
+            '  patch --fuzz=0 -Np1 -i "${srcdir}/0017-turn-off-shared-replies.patch"\n'
             '  patch --fuzz=0 -Np1 -i "${srcdir}/0007-keep-rag-credentials-external.patch"\n',
             recipe,
         )
@@ -318,6 +319,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             "0014-refuse-local-machines.patch",
             "0015-copy-only-attached-files.patch",
             "0016-sandbox-html-files.patch",
+            "0017-turn-off-shared-replies.patch",
             "open-webui-service-tls.py",
             "open-webui-rag-gate.py",
             "open-webui-session-epoch-ledger.py",

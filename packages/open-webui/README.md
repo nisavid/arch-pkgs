@@ -5,7 +5,7 @@ native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the
 sources, the private lock, the offline closures, and patches 0001–0006 and
-0013, and has added 0014, 0015, and 0016. The next patch that `prepare()`
+0013, and has added 0014, 0015, 0016, and 0017. The next patch that `prepare()`
 applies, 0007, has not been redone.
 
 This candidate is not approved for production activation or publication. A
@@ -245,6 +245,8 @@ not replace the integrated acceptance and promotion gates above.
   forwarding, code execution/interpreter, automations, and update checks are
   disabled by the packaged baseline. The household profile also turns off the
   calendar, evaluation arena models, and retrieval query generation.
+- Replies to shared chats are turned off, in team folders too; people can still
+  read and clone them.
 
 ## URL Collection Ownership
 

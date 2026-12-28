@@ -1,0 +1,377 @@
+# Turn off replies to shared chats.
+# Open WebUI commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
+# Open WebUI 0.14.3 sdist SHA-256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89
+# tests/test_open_webui_shared_replies.py covers this behavior.
+
+diff --git a/backend/open_webui/models/chats.py b/backend/open_webui/models/chats.py
+--- a/backend/open_webui/models/chats.py
++++ b/backend/open_webui/models/chats.py
+@@ -2018,26 +2018,11 @@
+             return False
+         if chat.user_id == user.id or user.role == 'admin' and permission == 'read' and ENABLE_ADMIN_CHAT_ACCESS:
+             return True
+-        from open_webui.models.shared_chats import SharedChats
+-
+-        shared = await SharedChats.get_by_chat_id(id, db=db)
+-        if (
+-            shared
+-            and shared.chat.get('share_mode') == 'continue'
+-            and await AccessGrants.has_access(
+-                user_id=user.id, resource_type='shared_chat', resource_id=id, permission='read', db=db
+-            )
+-        ):
+-            return True
+         if chat.folder_id:
+             from open_webui.utils.access_control.folders import has_folder_access
+ 
+             folder = await Folders.get_folder_by_id(chat.folder_id, db=db)
+-            if (
+-                folder
+-                and (permission == 'read' or (folder.data or {}).get('share_mode') == 'continue')
+-                and await has_folder_access(user.id, folder, permission, db)
+-            ):
++            if folder and permission == 'read' and await has_folder_access(user.id, folder, permission, db):
+                 return True
+         # A run chat is readable by anyone the automation is shared with.
+         automation_id = (chat.meta or {}).get('automation_id')
+diff --git a/backend/open_webui/models/folders.py b/backend/open_webui/models/folders.py
+--- a/backend/open_webui/models/folders.py
++++ b/backend/open_webui/models/folders.py
+@@ -5,7 +5,7 @@
+ from typing import Optional
+ 
+ from open_webui.internal.db import Base, JSONField, get_async_db_context
+-from pydantic import BaseModel, ConfigDict
++from pydantic import BaseModel, ConfigDict, field_validator
+ from sqlalchemy import JSON, BigInteger, Boolean, Column, Text, delete, func, select, or_, and_
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
+@@ -46,6 +46,13 @@
+     updated_at: int
+ 
+     model_config = ConfigDict(from_attributes=True)
++
++    @field_validator('data')
++    @classmethod
++    def _clear_share_mode(cls, value: Optional[dict]) -> Optional[dict]:
++        if isinstance(value, dict) and value.get('share_mode') is not None:
++            return {**value, 'share_mode': None}
++        return value
+ 
+ 
+ class FolderMetadataResponse(BaseModel):
+@@ -353,6 +360,8 @@
+                     }
+                     if 'machine_id' in form_data['data']:
+                         folder.data.pop('terminal_id', None)  # former name; would otherwise linger in the merge
++                    if folder.data.get('share_mode') is not None:
++                        folder.data['share_mode'] = None
+ 
+                 if 'meta' in form_data:
+                     folder.meta = {
+diff --git a/backend/open_webui/models/shared_chats.py b/backend/open_webui/models/shared_chats.py
+--- a/backend/open_webui/models/shared_chats.py
++++ b/backend/open_webui/models/shared_chats.py
+@@ -4,7 +4,7 @@
+ from typing import Literal, Optional
+ 
+ from open_webui.internal.db import Base, JSONField, get_async_db_context
+-from pydantic import BaseModel, ConfigDict
++from pydantic import BaseModel, ConfigDict, field_validator
+ from sqlalchemy import JSON, BigInteger, Column, ForeignKey, Text, delete, select
+ from sqlalchemy.ext.asyncio import AsyncSession
+ from sqlalchemy.orm import defer
+@@ -47,6 +47,13 @@
+ 
+     created_at: int
+     updated_at: int
++
++    @field_validator('chat')
++    @classmethod
++    def _clear_share_mode(cls, value: dict) -> dict:
++        if isinstance(value, dict) and value.get('share_mode') is not None:
++            return {**value, 'share_mode': None}
++        return value
+ 
+ 
+ class SharedChatResponse(BaseModel):
+@@ -84,7 +91,7 @@
+                 chat_id=chat_id,
+                 user_id=user_id,
+                 title=chat.title,
+-                chat={**chat.chat, 'share_mode': share_mode},
++                chat={**chat.chat, 'share_mode': None},
+                 created_at=now,
+                 updated_at=now,
+             )
+@@ -114,8 +121,7 @@
+             shared_chat.title = chat.title
+             shared_chat.chat = {
+                 **chat.chat,
+-                'share_mode': shared_chat.chat.get('share_mode'),
+-                **(form_data.model_dump(exclude_unset=True) if form_data else {}),
++                'share_mode': None,
+             }
+             shared_chat.updated_at = int(time.time())
+ 
+@@ -127,14 +133,7 @@
+         async with get_async_db_context(db) as db:
+             shared = await db.get(SharedChat, share_id)
+             if shared:
+-                if share_mode is None and shared.chat.get('share_mode') == 'continue':
+-                    from open_webui.models.chats import Chats
+-
+-                    chat = await Chats.get_chat_by_id(shared.chat_id, db=db)
+-                    if chat:
+-                        shared.chat = chat.chat
+-                        shared.title = chat.title
+-                shared.chat = {**shared.chat, 'share_mode': share_mode}
++                shared.chat = {**shared.chat, 'share_mode': None}
+                 await db.commit()
+ 
+     async def get_by_id(self, share_id: str, db: Optional[AsyncSession] = None) -> Optional[SharedChatModel]:
+diff --git a/backend/open_webui/routers/search.py b/backend/open_webui/routers/search.py
+--- a/backend/open_webui/routers/search.py
++++ b/backend/open_webui/routers/search.py
+@@ -281,14 +281,9 @@
+         shared_chats = []
+         if not scope and sharing != 'mine' and not chat_filtered:
+             shared_chats = (
+-                await db.execute(
+-                    select(
+-                        SharedChat.id, SharedChat.chat_id, SharedChat.chat['share_mode'].as_string().label('share_mode')
+-                    ).where(granted('shared_chat', SharedChat.chat_id))
+-                )
++                await db.execute(select(SharedChat.id).where(granted('shared_chat', SharedChat.chat_id)))
+             ).all()
+-        continue_shared = [shared_chat.chat_id for shared_chat in shared_chats if shared_chat.share_mode == 'continue']
+-        live_access = or_(Chat.user_id == user.id, Chat.folder_id.in_(folder_map), Chat.id.in_(continue_shared))
++        live_access = or_(Chat.user_id == user.id, Chat.folder_id.in_(folder_map))
+         live_ids = select(Chat.id).where(live_access)
+         rank = (
+             title_rank(Chat.title, query)
+diff --git a/backend/open_webui/utils/inbox.py b/backend/open_webui/utils/inbox.py
+--- a/backend/open_webui/utils/inbox.py
++++ b/backend/open_webui/utils/inbox.py
+@@ -112,7 +112,6 @@
+     from open_webui.models.access_grants import AccessGrants
+     from open_webui.models.channels import ChannelMember
+     from open_webui.models.folders import Folder
+-    from open_webui.models.shared_chats import SharedChat
+     from open_webui.utils.access_control import combine_permissions, fill_missing_permissions
+ 
+     if user.role not in {'user', 'admin'}:
+@@ -158,12 +157,9 @@
+     if admin and ENABLE_ADMIN_CHAT_ACCESS:
+         queries['chat'] = select(chat.id)
+     else:
+-        # Check the grant first so only snapshots shared with this user get parsed.
+-        share_mode = case((grant('shared_chat', SharedChat.chat_id), SharedChat.chat['share_mode'].as_string()))
+         chats = union(
+             select(chat.id).where(chat.user_id == user.id),
+             select(chat.id).where(true() if admin else false(), chat.meta['internal'].as_boolean().is_(True)),
+-            select(SharedChat.chat_id).where(share_mode == 'continue'),
+             select(chat.id).where(chat.folder_id.in_(select(folders.c.id))),
+         ).subquery()
+         queries['chat'] = select(chats.c.id)
+diff --git a/backend/open_webui/utils/machines/__init__.py b/backend/open_webui/utils/machines/__init__.py
+--- a/backend/open_webui/utils/machines/__init__.py
++++ b/backend/open_webui/utils/machines/__init__.py
+@@ -424,34 +424,10 @@
+ 
+ 
+ async def can_use_session_machine(user, chat, state: dict) -> bool:
+-    """Whether a chat's agent machine is the caller's own, or belongs to someone who shared the chat for replies."""
+-    from open_webui.models.access_grants import AccessGrants
+-    from open_webui.models.folders import Folders
+-    from open_webui.models.shared_chats import SharedChats
+-    from open_webui.utils.access_control.folders import has_folder_access
++    """Whether a chat's agent machine belongs to the caller."""
+     from open_webui.utils.agents.session import instance_user_id_of
+ 
+-    instance_user_id = instance_user_id_of(state)
+-    if instance_user_id == user.id:
+-        return True
+-    # Mirrors the write channels of Chats.has_chat_access.
+-    shared = await SharedChats.get_by_chat_id(chat.id)
+-    if (
+-        shared
+-        and shared.user_id == instance_user_id
+-        and shared.chat.get('share_mode') == 'continue'
+-        and await AccessGrants.has_access(user.id, 'shared_chat', chat.id, 'read')
+-    ):
+-        return True
+-    folder = await Folders.get_folder_by_id(chat.folder_id) if chat.folder_id else None
+-    if (
+-        folder
+-        and folder.user_id == instance_user_id
+-        and (folder.data or {}).get('share_mode') == 'continue'
+-        and await has_folder_access(user.id, folder, 'write', None)
+-    ):
+-        return True
+-    return False
++    return instance_user_id_of(state) == user.id
+ 
+ 
+ async def find_machine_connection(user, machine_id, metadata=None, request=None):
+diff --git a/src/lib/components/chat/ShareChatModal.svelte b/src/lib/components/chat/ShareChatModal.svelte
+--- a/src/lib/components/chat/ShareChatModal.svelte
++++ b/src/lib/components/chat/ShareChatModal.svelte
+@@ -9,7 +9,6 @@
+ 	import {
+ 		deleteSharedChatById,
+ 		getChatById,
+-		getChatByShareId,
+ 		shareChatById,
+ 		getChatAccessGrants,
+ 		updateChatAccessGrants
+@@ -26,14 +25,13 @@
+ 
+ 	let chat: any = null;
+ 	let shareUrl = null;
+-	let shareMode: 'continue' | null = null;
+ 	let accessGrants: any[] = [];
+ 	const i18n = getContext<Writable<i18nType>>('i18n');
+ 
+ 	const shareLocalChat = async () => {
+ 		const _chat = chat;
+ 
+-		const sharedChat = await shareChatById(getAccessToken(), chatId, shareMode);
++		const sharedChat = await shareChatById(getAccessToken(), chatId);
+ 		shareUrl = `${window.location.origin}/s/${sharedChat.share_id}`;
+ 		console.log(shareUrl);
+ 		chat = await getChatById(getAccessToken(), chatId);
+@@ -75,10 +73,6 @@
+ 		if (!chatId) return;
+ 		try {
+ 			accessGrants = (await getChatAccessGrants(getAccessToken(), chatId)) ?? [];
+-			shareMode = chat?.share_id
+-				? ((await getChatByShareId(getAccessToken(), chat.share_id).catch(() => null))?.chat
+-						?.share_mode ?? null)
+-				: null;
+ 		} catch (e) {
+ 			console.error('Failed to load access grants', e);
+ 			accessGrants = [];
+@@ -90,7 +84,7 @@
+ 			if (!chat.share_id) {
+ 				await shareLocalChat();
+ 			}
+-			await updateChatAccessGrants(getAccessToken(), chatId, accessGrants, shareMode);
++			await updateChatAccessGrants(getAccessToken(), chatId, accessGrants);
+ 			toast.success($i18n.t('Access updated'));
+ 		} catch (e) {
+ 			toast.error(`${e}`);
+@@ -174,11 +168,6 @@
+ 				</div>
+ 
+ 				<div class="mt-3">
+-					{#if shareMode === 'continue'}
+-						<p class="mb-3 text-xs text-base-500">
+-							{$i18n.t('People who can reply may get access to this chat’s machine and files.')}
+-						</p>
+-					{/if}
+ 					<AccessControl
+ 						bind:accessGrants
+ 						accessRoles={['read']}
+@@ -189,21 +178,7 @@
+ 						allowGroups={($user?.permissions?.access_grants?.allow_groups ?? true) ||
+ 							$user?.role === 'admin'}
+ 						onChange={saveAccessGrants}
+-					>
+-						{#if accessGrants.length > 0}
+-							<label class="flex w-full items-center justify-between mt-3 mb-1 text-xs">
+-								<span>{$i18n.t('Sharing mode')}</span>
+-								<select
+-									class="bg-transparent text-xs outline-none pe-5"
+-									bind:value={shareMode}
+-									on:change={saveAccessGrants}
+-								>
+-									<option value={null}>{$i18n.t('Clone only')}</option>
+-									<option value="continue">{$i18n.t('Allow replies')}</option>
+-								</select>
+-							</label>
+-						{/if}
+-					</AccessControl>
++					/>
+ 				</div>
+ 
+ 				<div class="flex flex-wrap justify-end gap-1 mt-3">
+diff --git a/src/lib/components/layout/Sidebar/Folders/FolderShareModal.svelte b/src/lib/components/layout/Sidebar/Folders/FolderShareModal.svelte
+--- a/src/lib/components/layout/Sidebar/Folders/FolderShareModal.svelte
++++ b/src/lib/components/layout/Sidebar/Folders/FolderShareModal.svelte
+@@ -31,7 +31,6 @@
+ 
+ 	let accessGrants: AccessGrant[] = [];
+ 	let loading = false;
+-	let shareMode: 'continue' | null = null;
+ 
+ 	// Sharing a folder does not share the machine its directory is on.
+ 	$: machineId = machineIdOf(folder?.data) ?? folder?.machine_id;
+@@ -63,12 +62,10 @@
+ 			const freshFolder = await loadFolderDetails(getAccessToken(), folder.id, true);
+ 			if (freshFolder) {
+ 				accessGrants = freshFolder.access_grants ?? [];
+-				shareMode = freshFolder.data?.share_mode ?? null;
+ 			}
+ 		} catch (e) {
+ 			toast.error(`${e}`);
+ 			accessGrants = folder?.access_grants ?? [];
+-			shareMode = folder?.data?.share_mode ?? null;
+ 		} finally {
+ 			loading = false;
+ 		}
+@@ -78,12 +75,7 @@
+ 		if (!folder || loading) return;
+ 		loading = true;
+ 		try {
+-			const res = await updateFolderAccessById(
+-				getAccessToken(),
+-				folder.id,
+-				accessGrants,
+-				shareMode
+-			);
++			const res = await updateFolderAccessById(getAccessToken(), folder.id, accessGrants);
+ 			if (res) {
+ 				updateFolderDetails(folder.id, res);
+ 				markFolderChatsDirty(folder.id);
+@@ -138,18 +130,6 @@
+ 						{$i18n.t('Access granted to parent folders also applies here.')}
+ 					</p>
+ 				{/if}
+-				<label class="flex w-full items-center justify-between mt-3 mb-1 text-xs">
+-					<span>{$i18n.t('Sharing mode')}</span>
+-					<select
+-						class="bg-transparent text-xs outline-none pe-5"
+-						bind:value={shareMode}
+-						disabled={loading}
+-						on:change={handleAccessChange}
+-					>
+-						<option value={null}>{$i18n.t('Clone only')}</option>
+-						<option value="continue">{$i18n.t('Allow replies')}</option>
+-					</select>
+-				</label>
+ 			</AccessControl>
+ 			{#if withoutMachine}
+ 				<p class="mt-2 text-xs text-base-500 dark:text-base-400">
+diff --git a/src/lib/components/teams/Team.svelte b/src/lib/components/teams/Team.svelte
+--- a/src/lib/components/teams/Team.svelte
++++ b/src/lib/components/teams/Team.svelte
+@@ -269,7 +269,7 @@
+ 		}
+ 	};
+ 
+-	// Creates a folder shared with the team, with edit access and chats that members can continue.
++	// Creates a folder shared with the team, with edit access.
+ 	const createFolder = async ({ name, data, meta }: any) => {
+ 		name = name?.trim();
+ 		if (!name || !team) return toast.error($i18n.t('Folder name cannot be empty.'));
+@@ -284,8 +284,7 @@
+ 					principal_type: 'team',
+ 					principal_id: teamId,
+ 					permission
+-				})),
+-				'continue'
++				}))
+ 			)
+ 		);
+ 		showFolderModal = false;

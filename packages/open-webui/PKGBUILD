@@ -83,6 +83,7 @@ source=(
   '0014-refuse-local-machines.patch'
   '0015-copy-only-attached-files.patch'
   '0016-sandbox-html-files.patch'
+  '0017-turn-off-shared-replies.patch'
   'open-webui-service-tls.py'
   'open-webui-sitecustomize.py'
   'open-webui-rag-gate.py'
@@ -131,6 +132,7 @@ sha256sums=('2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89'
             'abf9b81288abf8f945bc197b204d461f7901b463a3db9b9fde964b538ca329c4'
             '4ae3801c581be84d9fbef39b464b69e8703d0c17be01ee8095679018dfb14e01'
             '5632fe8a8cf75c3b5d182c3f00ec119ab0b4ae60a8d0af54b38d276067e6bce7'
+            '4ce0cd9b69c7c352dc44992900658f7b21f8cf1ccc71c298c24331f411bd03e1'
             'ce7a27f9d7ba521215aa6e7acee115b099e5734d3cecfbb7ffac04a56f210608'
             '021ed4fe8cccfd512be80f81b82b1cd77c0470ad77c2077f4ec08afeb03f257d'
             '02250de65051c4211502326b2c9b7e1d440922b71328ba885a26a49631f8d8a5'
@@ -189,6 +191,7 @@ prepare() {
   patch --fuzz=0 -Np1 -i "${srcdir}/0015-copy-only-attached-files.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0014-refuse-local-machines.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0016-sandbox-html-files.patch"
+  patch --fuzz=0 -Np1 -i "${srcdir}/0017-turn-off-shared-replies.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0007-keep-rag-credentials-external.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0008-page-qdrant-scroll.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0009-authenticate-service-peers.patch"
