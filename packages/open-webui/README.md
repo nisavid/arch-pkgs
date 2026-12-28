@@ -211,21 +211,37 @@ not replace the integrated acceptance and promotion gates above.
 - The packaged service does not support local machines. Use Tether, a machine
   address, or SSH instead. `ENABLE_RUNTIMES=false` is set in the packaged
   defaults.
-- On behalf of the person using it, a connected computer can call only Open
-  WebUI's tool endpoint, `/api/v1/mcp`, on a new instance. That gives it Open
-  WebUI's built-in tools and the MCP connections that person may use. Other tool
+- Through its machine connection, a connected computer can call only Open
+  WebUI's tool endpoint, `/api/v1/mcp`, on a new instance. It acts there for the
+  person who is using it through Open WebUI, which gives it Open WebUI's
+  built-in tools and the MCP connections that person may use. Other tool
   servers are available there only during a coding-agent turn whose chat has
   them selected. Open Terminal's `owui tools` command works there; its other
   `owui` commands, such as `owui files`, are refused (checked against Open
   Terminal 0.19.4).
 
-  An instance whose database was first created without these defaults keeps its
-  stored values, so an administrator must set the limit there. To set or change
-  it, open Authentication in the admin settings and turn on "API Keys", which
-  shows the fields. Turn on "API Key Endpoint Restrictions", enter `/api/v1/mcp`
-  or other paths under "Allowed Endpoints", turn "API Keys" off again, and save.
-  The limit applies to connected computers; API keys themselves stay refused
-  whatever that switch says.
+  If several people use a computer that was added by address or over SSH, leave
+  the "Open WebUI Access" switch in that computer's settings off, which is the
+  default. The switch turns this machine connection on, and Open Terminal does
+  not isolate people who share a computer (see its own `SECURITY.md`).
+
+  The endpoint limit covers requests that reach Open WebUI through the machine
+  connection. It does not cover the Tether app's own sign-in. Tether signs in as
+  the person and shows Open WebUI in its window, so that sign-in has nearly the
+  same access as the person has in a browser. Sign in to Tether with an ordinary
+  account, not an administrator's; nothing enforces that. The sign-in lasts up
+  to 90 days by default. Signing out in Tether while Open WebUI can be reached,
+  or changing the person's password, ends it. Turning Tether off in the admin
+  settings disconnects the computer but does not end the sign-in.
+
+  An instance whose database was first created without the endpoint-restriction
+  defaults keeps its stored values, so an administrator must set the limit
+  there. To set or change it, open Authentication in the admin settings and turn
+  on "API Keys", which shows the fields. Turn on "API Key Endpoint
+  Restrictions", enter `/api/v1/mcp` or other paths under "Allowed Endpoints",
+  turn "API Keys" off again, and save. The limit applies to requests through the
+  machine connection; API keys themselves stay refused whatever that switch
+  says.
 - The unit keeps `IPAddressDeny=any` and sets
   `IPAddressAllow=localhost 100.64.0.0/10 fd7a:115c:a1e0::/48`: this computer's
   loopback addresses and Tailscale's address ranges. Any computer on the tailnet
