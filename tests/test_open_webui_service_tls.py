@@ -224,7 +224,7 @@ class PolicyTests(TLSFixtures, unittest.TestCase):
         self.assertNotIn(CANARY, result.stderr)
         self.assertNotIn("application imported", result.stderr)
 
-    def test_both_actual_qdrant_constructors_use_policy_after_paging_patch(self):
+    def test_both_actual_qdrant_constructors_use_policy(self):
         import ast
         fixture = ROOT / "tools/fixtures/open-webui-household"
         with tempfile.TemporaryDirectory() as directory:
@@ -233,8 +233,7 @@ class PolicyTests(TLSFixtures, unittest.TestCase):
                 target = root / f"backend/open_webui/retrieval/vector/dbs/{name}.py"
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes((fixture / f"open-webui-0.11.4-pristine-{name.replace('_', '-')}.py").read_bytes())
-            for patch in ("0008-page-qdrant-scroll.patch", "0009-authenticate-service-peers.patch"):
-                subprocess.run(["patch", "--fuzz=0", "-Np1", "-i", str(PACKAGE / patch)], cwd=root, check=True, capture_output=True)
+            subprocess.run(["patch", "--fuzz=0", "-Np1", "-i", str(PACKAGE / "0009-authenticate-service-peers.patch")], cwd=root, check=True, capture_output=True)
             for name in ("qdrant", "qdrant_multitenancy"):
                 tree = ast.parse((root / f"backend/open_webui/retrieval/vector/dbs/{name}.py").read_text())
                 cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "QdrantClient")

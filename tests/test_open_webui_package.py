@@ -310,7 +310,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             "0005-require-qualified-reranking.patch",
             "0006-enforce-session-epoch.patch",
             "0007-keep-rag-credentials-external.patch",
-            "0008-page-qdrant-scroll.patch",
+            "0008-search-without-creating-indexes.patch",
             "0009-authenticate-service-peers.patch",
             "0010-isolate-explicit-redis-trust.patch",
             "0011-require-admin-bootstrap.patch",

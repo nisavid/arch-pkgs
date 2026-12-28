@@ -15,8 +15,12 @@ from types import SimpleNamespace as NS
 from urllib.parse import urlsplit
 from unittest.mock import AsyncMock
 
-from tests.open_webui_household_source_fixture import RAG_PATCH_0_11_4, materialize_exact_open_webui_source
-from tests.test_open_webui_qdrant_paging import AnyModels, PRISTINE_CLIENTS, filter_matches
+from tests.open_webui_household_source_fixture import (
+    FIXTURE_ROOT,
+    RAG_PATCH_0_11_4,
+    materialize_exact_open_webui_source,
+)
+from tests.test_open_webui_qdrant_paging import AnyModels, filter_matches
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'packages/open-webui'
@@ -24,6 +28,9 @@ PATCH = PACKAGE / '0012-bind-url-collections-to-owner.patch'
 ROUTER = 'backend/open_webui/routers/retrieval.py'
 UTILS = 'backend/open_webui/retrieval/utils.py'
 QDRANT = 'backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py'
+# Exact bytes of the client in the 0.11.4 sdist, which 0009 and 0012 still target.
+QDRANT_FIXTURE = FIXTURE_ROOT / 'open-webui-0.11.4-pristine-qdrant-multitenancy.py'
+QDRANT_SHA256 = 'afee2d19757088bd87db5719882897f516dbb16ed9cfed53dceb3b2711f58b8f'
 
 
 class HTTPException(Exception):
@@ -144,15 +151,14 @@ class URLCollectionOwnershipTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp, cls.source = materialize_exact_open_webui_source()
-        for relative, (fixture, digest) in PRISTINE_CLIENTS.items():
-            if hashlib.sha256(fixture.read_bytes()).hexdigest() != digest:
-                raise AssertionError('client source fixture digest mismatch')
-            target = cls.source / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(fixture, target)
-        # Apply the preceding package patches that touch these exact files.
+        if hashlib.sha256(QDRANT_FIXTURE.read_bytes()).hexdigest() != QDRANT_SHA256:
+            raise AssertionError('client source fixture digest mismatch')
+        (cls.source / QDRANT).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(QDRANT_FIXTURE, cls.source / QDRANT)
+        # Apply the preceding package patches that touch these exact files. 0008 targets
+        # 0.14.3 and changes nothing that 0009 and 0012 need.
         for patch in (RAG_PATCH_0_11_4,
-                      '0007-keep-rag-credentials-external.patch', '0008-page-qdrant-scroll.patch',
+                      '0007-keep-rag-credentials-external.patch',
                       '0009-authenticate-service-peers.patch'):
             subprocess.run(['git', 'apply', '--include='+ROUTER, '--include='+UTILS,
                             '--include='+QDRANT, str(PACKAGE / patch)], cwd=cls.source, check=True,

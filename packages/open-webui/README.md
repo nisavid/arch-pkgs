@@ -5,8 +5,8 @@ native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the
 sources, the private lock, the offline closures, and patches 0001–0006 and
-0013, and has added 0014, 0015, 0016, and 0017. The next patch that `prepare()`
-applies, 0007, has not been redone.
+0013, has replaced 0008, and has added 0014, 0015, 0016, and 0017. The next
+patch that `prepare()` applies, 0007, has not been redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -775,45 +775,32 @@ turned off:
   headers from `127.0.0.1`, which any local process can forge. It is
   untested.
 
-## Qdrant Scroll Paging
+## Qdrant Filtered Search
 
-`0008-page-qdrant-scroll.patch` makes `query()` and `get()` in both Open WebUI
-Qdrant clients follow Qdrant's `next_page_offset`, asking for at most 1,000
-points per request.
+`0008-search-without-creating-indexes.patch` stops a filtered `search()` in the
+multitenancy Qdrant client (the package uses that mode) from asking Qdrant to
+create indexes first. It goes straight to the query, with the tenant condition
+and the caller's filter as before. Index creation along with a new collection
+stays, and unfiltered searches are unchanged.
 
-- **Stop conditions:** paging stops when Qdrant returns no next offset or a
-  positive caller `limit` is reached, and the last request asks only for the
-  remaining count. As guards, it also stops on an empty page or on the offset
-  it was just sent, logs a warning naming the collection, the reason and the
-  number of points read, and keeps the points already read. A caller `limit` of
-  0 or less makes `query()` return an empty result after the existing
-  collection check, without a scroll request (upstream sent the limit to
-  Qdrant, which rejects `limit=0`); a missing collection still returns `None`.
-- **Why:** upstream reads with a single scroll whose limit is
-  `NO_LIMIT = 999999999`, a "fetch everything" stand-in added in
-  [open-webui#6050](https://github.com/open-webui/open-webui/pull/6050) (2024).
-  Qdrant's strict mode is opt-in and off by default upstream; the packaged
-  Qdrant config enables it with `max_query_limit: 1000`, so Qdrant rejects
-  that request with HTTP 400. Uploads fail with that 400 during file
-  processing. From reading the code, the failing call is the hash-dedup check
-  once the shared collection exists. From reading the code (not reproduced):
-  hybrid search's full-collection prefetch hits the same 400, the error is
-  caught and logged, and retrieval returns no documents, with no error.
-- **Concurrent writes:** a paged read is not a point-in-time snapshot. Points
-  written during the read may or may not appear; every point present for the
-  whole read is returned exactly once. The prior single scroll was one atomic
-  read per shard.
-- **Page-size coupling:** `SCROLL_PAGE_SIZE` must stay at or below the
-  packaged Qdrant `max_query_limit` in
-  [`../qdrant/qdrant.config.yaml`](../qdrant/qdrant.config.yaml). Lowering
-  that limit requires lowering the page size in the same change.
-- **Out of scope:** `search()` top-k is unchanged. In the non-multitenancy
-  client, `search(limit=None)` still maps to `NO_LIMIT`; the household runs in
-  multitenancy mode and does not use that path.
-- **Drop condition:** drop 0008 only once an upstream Open WebUI release
-  pages Qdrant scroll reads with requests at or below the packaged Qdrant
-  `max_query_limit` (1000), and only after checking a strict-mode read of more
-  than 1,000 points against that release.
+- **Why:** Open WebUI added this index step after 0.11.4. The packaged runtime
+  token (`prw`, limited to the package's collections) may read and write points
+  but not create an index, even one that already exists, so Qdrant answers
+  HTTP 403 and the search fails. Without that step, filtered search works as it
+  did in 0.11.4, and the token stays as narrow as it is.
+- **Unindexed filtering:** these searches (memories in a folder, by
+  `metadata.folder_id`; the search for knowledge bases, by
+  `metadata.knowledge_base_id`) run without an index on those two fields unless
+  one exists. Without one, they need `unindexed_filtering_retrieve: true` in
+  Qdrant's strict mode, which is the packaged setting in
+  [`../qdrant/qdrant.config.yaml`](../qdrant/qdrant.config.yaml).
+- **Scroll paging:** paging is upstream's now. `query()` and `get()` read at
+  most `SCROLL_PAGE_SIZE` (1000) points per request, and that page size must
+  stay at or below the packaged `max_query_limit`; a test checks both. Lowering
+  that limit needs a smaller page size in the same change.
+- **Drop condition:** drop 0008 only once a filtered search in an upstream
+  Open WebUI release works with a token that may not create indexes, and only
+  after checking that against the release.
 
 ## Maintenance Baseline
 
@@ -854,8 +841,9 @@ points per request.
     tailnet route, with the host's `127.0.0.1` and `::1` denied to it and log
     uploads off unless the operator opts in; its login and serve
     configuration stay runtime state.
-  - Page Qdrant scroll reads under the packaged strict-mode query limit
-    ([Qdrant Scroll Paging](#qdrant-scroll-paging)).
+  - Run filtered multitenancy searches without asking Qdrant to create indexes
+    first, so they work with the packaged runtime `prw` token
+    ([Qdrant Filtered Search](#qdrant-filtered-search)).
   - Authenticate the local Qdrant and Valkey peers with verified TLS before
     sending service credentials ([Service Peer Authentication](#service-peer-authentication)).
   - Keep the model provider and household choices out of the packaged
