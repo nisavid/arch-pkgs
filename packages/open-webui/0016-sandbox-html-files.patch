@@ -1,0 +1,25 @@
+# Serve an administrator's HTML files in a sandbox.
+# Open WebUI commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
+# Open WebUI 0.14.3 sdist SHA-256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89
+# Rule: GET /api/v1/files/{id}/content/html sends Content-Security-Policy: sandbox allow-scripts allow-downloads allow-forms and X-Content-Type-Options: nosniff on its FileResponse.
+# Unchanged: authentication, ownership, file access checks, missing-file handling, and all other response headers stay as upstream defines them; an environment CONTENT_SECURITY_POLICY is appended beside the route's header.
+# tests/test_open_webui_html_file_route.py covers this behavior.
+
+diff --git a/backend/open_webui/routers/files.py b/backend/open_webui/routers/files.py
+--- a/backend/open_webui/routers/files.py
++++ b/backend/open_webui/routers/files.py
+@@ -1040,7 +1040,13 @@
+             # Check if the file already exists in the cache
+             if file_path.is_file():
+                 log.debug('file_path: %s', file_path)
+-                return FileResponse(file_path)
++                return FileResponse(
++                    file_path,
++                    headers={
++                        'Content-Security-Policy': 'sandbox allow-scripts allow-downloads allow-forms',
++                        'X-Content-Type-Options': 'nosniff',
++                    },
++                )
+             else:
+                 raise HTTPException(
+                     status_code=status.HTTP_404_NOT_FOUND,

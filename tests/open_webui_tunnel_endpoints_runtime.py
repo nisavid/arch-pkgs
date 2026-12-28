@@ -306,7 +306,10 @@ class TunnelEndpointsOpenWebUI:
             replaced = {n: sys.modules.pop(n) for n in list(sys.modules) if owns(n)}
             if stand_in_jwt:
                 sys.modules["jwt"] = epoch_rt._stand_in_jwt()
-            finder = _Finder(self.backend, stubbed, REAL_MODULES)
+            real_modules = REAL_MODULES
+            if (self.backend / "open_webui/utils/security_headers.py").is_file():
+                real_modules = ("open_webui.utils.security_headers", *real_modules)
+            finder = _Finder(self.backend, stubbed, real_modules)
             writes_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
             saved_swagger = fastapi.applications.get_swagger_ui_html
             sys.meta_path.insert(0, finder)
@@ -329,7 +332,7 @@ class TunnelEndpointsOpenWebUI:
             self._stack.callback(_restore)
             self._supply_pre_import()
             with contextlib.redirect_stdout(io.StringIO()):
-                for name in REAL_MODULES:
+                for name in real_modules:
                     self.modules[name] = importlib.import_module(name)
             middleware = self["utils.middleware"]
             middleware.prepare_tool_call = lambda *_args, **_kwargs: None

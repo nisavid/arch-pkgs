@@ -1,5 +1,6 @@
 """Import Open WebUI 0.14.3's machine and runtime modules with patch 0014 applied."""
 
+import asyncio
 import hashlib
 import importlib
 import importlib.abc
@@ -445,7 +446,7 @@ def load_upstream_env(backend: Path, environment: dict[str, str]) -> tuple[bool,
         sys.modules.update(saved)
 
 
-async def asgi_request(
+async def raw_asgi_request(
     app: fastapi.FastAPI,
     method: str,
     path: str,
@@ -453,22 +454,28 @@ async def asgi_request(
     body=None,
     query_string: bytes = b"",
     headers: list[tuple[bytes, bytes]] | None = None,
-) -> tuple[int, object]:
-    """Send one HTTP request to a FastAPI ASGI app without a socket."""
+) -> tuple[int, list[tuple[str, str]], bytes]:
+    """Send one HTTP request to a FastAPI ASGI app and return status, headers, and body."""
 
     sent = []
     raw = json.dumps(body).encode("utf-8") if body is not None else b""
     received = False
+    response_done = asyncio.Event()
 
     async def receive():
         nonlocal received
-        if received:
-            return {"type": "http.disconnect"}
-        received = True
-        return {"type": "http.request", "body": raw, "more_body": False}
+        if not received:
+            received = True
+            return {"type": "http.request", "body": raw, "more_body": False}
+        await response_done.wait()
+        return {"type": "http.disconnect"}
 
     async def send(message):
         sent.append(message)
+        if message["type"] == "http.response.body" and not message.get(
+            "more_body", False
+        ):
+            response_done.set()
 
     request_headers = []
     if body is not None:
@@ -491,10 +498,39 @@ async def asgi_request(
         "client": ("127.0.0.1", 12345),
         "server": ("127.0.0.1", 80),
     }
-    await app(scope, receive, send)
-    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    try:
+        await app(scope, receive, send)
+    finally:
+        response_done.set()
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    response_headers = [
+        (key.decode("latin-1").lower(), value.decode("latin-1"))
+        for key, value in start.get("headers", [])
+    ]
     payload = b"".join(
         m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+    )
+    return start["status"], response_headers, payload
+
+
+async def asgi_request(
+    app: fastapi.FastAPI,
+    method: str,
+    path: str,
+    *,
+    body=None,
+    query_string: bytes = b"",
+    headers: list[tuple[bytes, bytes]] | None = None,
+) -> tuple[int, object]:
+    """Send one HTTP request to a FastAPI ASGI app without a socket."""
+
+    status, _headers, payload = await raw_asgi_request(
+        app,
+        method,
+        path,
+        body=body,
+        query_string=query_string,
+        headers=headers,
     )
     return status, json.loads(payload) if payload else None
 

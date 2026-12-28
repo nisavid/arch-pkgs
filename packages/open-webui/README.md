@@ -5,8 +5,8 @@ native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the
 sources, the private lock, the offline closures, and patches 0001–0006 and
-0013, and has added 0014 and 0015. The next patch that `prepare()` applies,
-0007, has not been redone.
+0013, and has added 0014, 0015, and 0016. The next patch that `prepare()`
+applies, 0007, has not been redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
