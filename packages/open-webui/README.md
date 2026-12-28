@@ -211,6 +211,21 @@ not replace the integrated acceptance and promotion gates above.
 - The packaged service does not support local machines. Use Tether, a machine
   address, or SSH instead. `ENABLE_RUNTIMES=false` is set in the packaged
   defaults.
+- On behalf of the person using it, a connected computer can call only Open
+  WebUI's tool endpoint, `/api/v1/mcp`, on a new instance. That gives it Open
+  WebUI's built-in tools and the MCP connections that person may use. Other tool
+  servers are available there only during a coding-agent turn whose chat has
+  them selected. Open Terminal's `owui tools` command works there; its other
+  `owui` commands, such as `owui files`, are refused (checked against Open
+  Terminal 0.19.4).
+
+  An instance whose database was first created without these defaults keeps its
+  stored values, so an administrator must set the limit there. To set or change
+  it, open Authentication in the admin settings and turn on "API Keys", which
+  shows the fields. Turn on "API Key Endpoint Restrictions", enter `/api/v1/mcp`
+  or other paths under "Allowed Endpoints", turn "API Keys" off again, and save.
+  The limit applies to connected computers; API keys themselves stay refused
+  whatever that switch says.
 - Signup, API keys, server-side package installation, profile-image URL
   forwarding, code execution/interpreter, automations, update checks, and
   non-loopback IP egress are disabled by the packaged baseline. The household

@@ -452,6 +452,7 @@ async def asgi_request(
     *,
     body=None,
     query_string: bytes = b"",
+    headers: list[tuple[bytes, bytes]] | None = None,
 ) -> tuple[int, object]:
     """Send one HTTP request to a FastAPI ASGI app without a socket."""
 
@@ -469,12 +470,14 @@ async def asgi_request(
     async def send(message):
         sent.append(message)
 
-    headers = []
+    request_headers = []
     if body is not None:
-        headers = [
+        request_headers = [
             (b"content-type", b"application/json"),
             (b"content-length", str(len(raw)).encode("ascii")),
         ]
+    if headers:
+        request_headers.extend(headers)
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -484,7 +487,7 @@ async def asgi_request(
         "path": path,
         "raw_path": path.encode("ascii"),
         "query_string": query_string,
-        "headers": headers,
+        "headers": request_headers,
         "client": ("127.0.0.1", 12345),
         "server": ("127.0.0.1", 80),
     }
