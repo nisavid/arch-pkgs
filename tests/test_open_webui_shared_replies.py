@@ -63,9 +63,9 @@ REAL_MODULES = (
     "open_webui.utils.machines.tunnel", "open_webui.utils.tools", "open_webui.utils.inbox",
     "open_webui.routers.chats", "open_webui.routers.folders", "open_webui.routers.search",
 )
-STUBBED_PACKAGES = (
-    tunnel_rt.ALWAYS_STUBBED | {"itsdangerous", "loguru", "opentelemetry", "requests"}
-) - {"cryptography"}
+STUBBED_PACKAGES = tunnel_rt.ALWAYS_STUBBED | {
+    "cryptography", "itsdangerous", "loguru", "opentelemetry", "requests",
+}
 MACHINE_IDS = ("tether:m1", "template:conn-1:tpl-1", "direct-1", "ssh-1")
 
 
