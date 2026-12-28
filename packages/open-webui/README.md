@@ -226,11 +226,25 @@ not replace the integrated acceptance and promotion gates above.
   or other paths under "Allowed Endpoints", turn "API Keys" off again, and save.
   The limit applies to connected computers; API keys themselves stay refused
   whatever that switch says.
+- The unit keeps `IPAddressDeny=any` and sets
+  `IPAddressAllow=localhost 100.64.0.0/10 fd7a:115c:a1e0::/48`: this computer's
+  loopback addresses and Tailscale's address ranges. Any computer on the tailnet
+  can therefore be a machine or a tool server without a change to the unit, and
+  a tool call can send document text to it. The rest of the network and the
+  internet stay closed. `100.64.0.0/10` is shared address space (RFC 6598), so
+  on a network that also uses it, the limit admits those computers too.
+- `ENABLE_LOCAL_WEB_FETCH=false` and `AIOHTTP_CLIENT_ALLOW_REDIRECTS=false` are
+  set in the packaged defaults, and Open WebUI reads both from the environment
+  at every start. A web link that is added to a chat or a knowledge base, or
+  opened by a model, is not fetched from a loopback, private, or tailnet
+  address, and redirects are not followed. For a YouTube link, the settings cover
+  only the link itself, not the requests of the library that loads the
+  transcript. The internet is closed to the service as well, so by default it
+  loads no web pages or transcripts.
 - Signup, API keys, server-side package installation, profile-image URL
-  forwarding, code execution/interpreter, automations, update checks, and
-  non-loopback IP egress are disabled by the packaged baseline. The household
-  profile also turns off the calendar, evaluation arena models, and retrieval
-  query generation.
+  forwarding, code execution/interpreter, automations, and update checks are
+  disabled by the packaged baseline. The household profile also turns off the
+  calendar, evaluation arena models, and retrieval query generation.
 
 ## URL Collection Ownership
 

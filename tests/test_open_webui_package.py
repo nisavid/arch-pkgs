@@ -121,6 +121,8 @@ PACKAGED_DEFAULT_KEYS = frozenset(
         "OFFLINE_MODE",
         "ENABLE_RUNTIMES",
         "ENABLE_PROFILE_IMAGE_URL_FORWARDING",
+        "ENABLE_LOCAL_WEB_FETCH",
+        "AIOHTTP_CLIENT_ALLOW_REDIRECTS",
         "ENABLE_CODE_EXECUTION",
         "ENABLE_CODE_INTERPRETER",
         "USER_PERMISSIONS_FEATURES_CODE_INTERPRETER",
@@ -1157,8 +1159,14 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         )
         self.assertNotIn("RAG_OPENAI_API_KEY", wrapper)
         self.assertNotIn("RAG_EXTERNAL_RERANKER_API_KEY", wrapper)
-        self.assertIn("IPAddressDeny=any", service)
-        self.assertIn("IPAddressAllow=localhost", service)
+        self.assertEqual(
+            re.findall(r"(?m)^IPAddressDeny=(.*)$", service),
+            ["any"],
+        )
+        self.assertEqual(
+            re.findall(r"(?m)^IPAddressAllow=(.*)$", service),
+            ["localhost 100.64.0.0/10 fd7a:115c:a1e0::/48"],
+        )
 
     def test_stable_signing_and_encryption_authorities_must_be_distinct(self):
         wrapper = OPEN_WEBUI / "open-webui-wrapper"
@@ -1204,6 +1212,8 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             ("API_KEYS_ALLOWED_ENDPOINTS", "/api/v1/mcp"),
             ("UVICORN_WORKERS", "1"),
             ("ENABLE_PROFILE_IMAGE_URL_FORWARDING", "false"),
+            ("ENABLE_LOCAL_WEB_FETCH", "false"),
+            ("AIOHTTP_CLIENT_ALLOW_REDIRECTS", "false"),
             ("ENABLE_CODE_EXECUTION", "false"),
             ("ENABLE_CODE_INTERPRETER", "false"),
             ("ENABLE_AUTOMATIONS", "false"),
@@ -1549,6 +1559,22 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         self.assertIn("is refused with the gate's 503 detail", flat_notes)
         self.assertIn("fails with the same 503 detail instead", flat_notes)
         self.assertNotIn("returns that 503", flat_notes)
+        self.assertIn("IPAddressAllow=localhost 100.64.0.0/10 fd7a:115c:a1e0::/48", notes)
+        self.assertIn("shared address space (RFC 6598)", flat_notes)
+        self.assertIn("admits those computers too", flat_notes)
+        self.assertIn("ENABLE_LOCAL_WEB_FETCH=false", notes)
+        self.assertIn("AIOHTTP_CLIENT_ALLOW_REDIRECTS=false", notes)
+        self.assertIn("redirects are not followed", flat_notes)
+        self.assertIn(
+            "For a YouTube link, the settings cover only the link itself, not the "
+            "requests of the library that loads the transcript.",
+            flat_notes,
+        )
+        self.assertIn("by default it loads no web pages or transcripts", flat_notes)
+        self.assertIn(
+            "profile-image URL forwarding, code execution/interpreter", flat_notes
+        )
+        self.assertNotIn("non-loopback IP egress", flat_notes)
         self.assertNotIn("127.0.0.1:13305", notes)
         self.assertNotIn("0.9.5", notes)
         self.assertNotIn("127.0.0.1:8080", notes)
