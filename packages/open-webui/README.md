@@ -4,9 +4,9 @@ Disposable Arch package candidate for Open WebUI 0.14.3-1 and the fresh househol
 native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the
-sources, the private lock, the offline closures, and patches 0001–0006, 0009,
+sources, the private lock, the offline closures, and patches 0001–0007, 0009,
 0010, 0011, and 0013, has replaced 0008, and has added 0014, 0015, 0016, and
-0017. The next patch that `prepare()` applies, 0007, has not been redone.
+0017. The last patch that `prepare()` applies, 0012, has not been redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -89,7 +89,17 @@ not replace the integrated acceptance and promotion gates above.
 - Open WebUI stores no secret for its model connections while the profile's
   `OPENAI_API_KEYS` is empty; a key set there becomes a persistent setting in
   its database. The package keeps the embedding and reranking API-key settings
-  out of persistent configuration and out of the document settings form.
+  (`EMBEDDING_OPENAI_API_KEY`, `EMBEDDING_OLLAMA_API_KEY`,
+  `EMBEDDING_AZURE_OPENAI_API_KEY`, and `EXTERNAL_RERANKER_API_KEY`; leave the
+  legacy `RAG_*` key names unset) out of persistent configuration, out of
+  configuration and retrieval API responses, and out of the document settings
+  form.
+- If an existing database holds any of these four settings in its `config`
+  table, copy each value to its variable above in
+  `/etc/open-webui/household.env` before the first start on this version,
+  because every start deletes the rows for these four settings from the
+  `config` table. If the profile uses a legacy `RAG_*` key name, move its value
+  to the new name. Then run `sudo systemctl restart open-webui.service`.
 - On a new instance, the packaged defaults give every model the text of the
   files attached to a chat, through `DEFAULT_MODEL_METADATA`. An instance whose
   database was first created without that setting keeps its stored value. There,

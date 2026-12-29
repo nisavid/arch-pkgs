@@ -1161,8 +1161,17 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                 "admin-bootstrap-password",
             ],
         )
-        self.assertNotIn("RAG_OPENAI_API_KEY", wrapper)
-        self.assertNotIn("RAG_EXTERNAL_RERANKER_API_KEY", wrapper)
+        for key in (
+            "EMBEDDING_OPENAI_API_KEY",
+            "EMBEDDING_OLLAMA_API_KEY",
+            "EMBEDDING_AZURE_OPENAI_API_KEY",
+            "EXTERNAL_RERANKER_API_KEY",
+            "RAG_OPENAI_API_KEY",
+            "RAG_OLLAMA_API_KEY",
+            "RAG_AZURE_OPENAI_API_KEY",
+            "RAG_EXTERNAL_RERANKER_API_KEY",
+        ):
+            self.assertNotIn(key, wrapper, key)
         self.assertEqual(
             re.findall(r"(?m)^IPAddressDeny=(.*)$", service),
             ["any"],
@@ -1430,11 +1439,28 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                 " setting: the first start stores\n# it in Open WebUI's database,"
                 " not in a systemd credential.\n"
                 "# If the embedding or reranking provider requires a key, set\n"
-                "# RAG_OPENAI_API_KEY or RAG_EXTERNAL_RERANKER_API_KEY here,"
-                " respectively\n# (environment-only: Open WebUI never stores them"
-                " in its database or shows\n# them in its document settings form).\n"
+                "# EMBEDDING_OPENAI_API_KEY (or EMBEDDING_OLLAMA_API_KEY /\n"
+                "# EMBEDDING_AZURE_OPENAI_API_KEY for those engines) or\n"
+                "# EXTERNAL_RERANKER_API_KEY here, and leave the legacy RAG_* key"
+                " names unset\n# (environment-only: Open WebUI never stores them"
+                " in its database, returns\n# them from its APIs, or shows them"
+                " in its document settings form).\n"
             ],
         )
+        packaged = environment_assignments(read(OPEN_WEBUI / "open-webui.env"))
+        example_values = environment_assignments(example)
+        for key in (
+            "EMBEDDING_OPENAI_API_KEY",
+            "EMBEDDING_OLLAMA_API_KEY",
+            "EMBEDDING_AZURE_OPENAI_API_KEY",
+            "EXTERNAL_RERANKER_API_KEY",
+            "RAG_OPENAI_API_KEY",
+            "RAG_OLLAMA_API_KEY",
+            "RAG_AZURE_OPENAI_API_KEY",
+            "RAG_EXTERNAL_RERANKER_API_KEY",
+        ):
+            self.assertNotIn(key, packaged, key)
+            self.assertNotIn(key, example_values, key)
         for text in (secret_bullet, *key_comments):
             self.assertIsNone(re.search(r"lemonade|lemond", text, re.IGNORECASE))
         self.assertNotIn("stores no secret", example)

@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from unittest.mock import AsyncMock
 
 from tests.open_webui_household_source_fixture import (
+    EXTERNAL_CREDENTIALS_PATCH_0_11_4,
     FIXTURE_ROOT,
     RAG_PATCH_0_11_4,
     materialize_exact_open_webui_source,
@@ -158,7 +159,7 @@ class URLCollectionOwnershipTests(unittest.IsolatedAsyncioTestCase):
         # Apply the preceding package patches that touch these exact files. 0008 and
         # 0009 target 0.14.3 and change nothing that 0012 needs.
         for patch in (RAG_PATCH_0_11_4,
-                      '0007-keep-rag-credentials-external.patch'):
+                      EXTERNAL_CREDENTIALS_PATCH_0_11_4):
             subprocess.run(['git', 'apply', '--include='+ROUTER, '--include='+UTILS,
                             '--include='+QDRANT, str(PACKAGE / patch)], cwd=cls.source, check=True,
                            capture_output=True)
