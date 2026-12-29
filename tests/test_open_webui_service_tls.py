@@ -35,7 +35,7 @@ def certificate(root, name, san="IP:127.0.0.1", *, expired=False):
     cert, key = root / f"{name}.pem", root / f"{name}.key"
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-         "-subj", "/CN=disposable-test", "-addext", f"subjectAltName={san}",
+         "-subj", f"/CN=disposable-{name}", "-addext", f"subjectAltName={san}",
          "-keyout", str(key), "-out", str(cert)],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
@@ -68,6 +68,17 @@ def certificate(root, name, san="IP:127.0.0.1", *, expired=False):
     return cert, key
 
 
+def ca_directory(root, name, cert_path):
+    directory = root / f"{name}-ca-dir"
+    directory.mkdir()
+    shutil.copy2(cert_path, directory / cert_path.name)
+    subprocess.run(
+        ["openssl", "rehash", str(directory)],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return directory
+
+
 def server_context(pair):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -84,18 +95,41 @@ class Listener(socketserver.ThreadingTCPServer):
         self.protocol = protocol
         self.received = []
         self.failures = 0
+        self._connections_lock = threading.Lock()
+        self._connections = set()
         super().__init__(("127.0.0.1", 0), Handler)
+
+    def register_connection(self, connection):
+        with self._connections_lock:
+            self._connections.add(connection)
+
+    def unregister_connection(self, connection):
+        with self._connections_lock:
+            self._connections.discard(connection)
+
+    def drop_connections(self):
+        with self._connections_lock:
+            connections = list(self._connections)
+        for connection in connections:
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                connection.close()
 
 
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         connection = self.request
         connection.settimeout(2)
+        self.server.register_connection(connection)
         try:
             if self.server.tls_context is None:
                 self.server.received.append(connection.recv(65536))
                 return
-            connection = self.server.tls_context.wrap_socket(connection, server_side=True)
+            wrapped = self.server.tls_context.wrap_socket(connection, server_side=True)
+            self.server.unregister_connection(connection)
+            connection = wrapped
+            self.server.register_connection(connection)
             stream = connection.makefile("rb")
             if self.server.protocol == "http":
                 data = b""
@@ -132,6 +166,7 @@ class Handler(socketserver.BaseRequestHandler):
         except (ssl.SSLError, OSError, ValueError):
             self.server.failures += 1
         finally:
+            self.server.unregister_connection(connection)
             connection.close()
 
 
@@ -156,8 +191,13 @@ class TLSFixtures:
         cls.root = Path(cls.directory.name)
         cls.legitimate = certificate(cls.root, "legitimate")
         cls.impostor = certificate(cls.root, "impostor")
+        cls.other = certificate(cls.root, "other")
         cls.wrong_name = certificate(cls.root, "wrong-name", "IP:127.0.0.2")
         cls.expired = certificate(cls.root, "expired", expired=True)
+        cls.legitimate_dir = ca_directory(cls.root, "legitimate", cls.legitimate[0])
+        cls.impostor_dir = ca_directory(cls.root, "impostor", cls.impostor[0])
+        cls.legitimate_pem = cls.legitimate[0].read_text()
+        cls.legitimate_der = ssl.PEM_cert_to_DER_cert(cls.legitimate_pem)
         (cls.root / "invalid.pem").write_text("not a certificate")
 
     @classmethod
@@ -362,6 +402,396 @@ class ClientHandshakeTests(TLSFixtures, unittest.TestCase):
                                 await client.aclose()
                         asyncio.run(attempt())
                     self.assertNotIn(CANARY.encode(), b"".join(server.received))
+
+    def _explicit_ca_forms(self):
+        return (
+            ("file", {"ssl_ca_certs": str(self.legitimate[0])}),
+            ("folder", {"ssl_ca_path": str(self.legitimate_dir)}),
+            ("pem_data", {"ssl_ca_data": self.legitimate_pem}),
+            ("der_data", {"ssl_ca_data": self.legitimate_der}),
+            ("der_bytearray", {"ssl_ca_data": bytearray(self.legitimate_der)}),
+        )
+
+    def _redis_kwargs(self, port, *, retries=0, async_mode=False, **extra):
+        import redis.exceptions
+        from redis.backoff import NoBackoff
+        from redis.retry import Retry
+        from redis.asyncio.retry import Retry as AsyncRetry
+
+        retry_cls = AsyncRetry if async_mode else Retry
+        return {
+            "host": "127.0.0.1",
+            "port": port,
+            "username": "open-webui",
+            "password": CANARY,
+            "ssl": True,
+            "ssl_cert_reqs": "required",
+            "ssl_check_hostname": True,
+            "socket_timeout": 1,
+            "socket_connect_timeout": 1,
+            "retry": retry_cls(
+                NoBackoff(),
+                retries,
+                supported_errors=(redis.exceptions.ConnectionError,),
+            ),
+            **extra,
+        }
+
+    def test_redis_explicit_ca_forms_isolate_trust_on_connect_and_reconnect(self):
+        import redis
+        import redis.asyncio
+
+        ambient = {
+            "SSL_CERT_FILE": str(self.impostor[0]),
+            "SSL_CERT_DIR": str(self.impostor_dir),
+        }
+        for mode in ("sync", "async"):
+            for form, ca_kwargs in self._explicit_ca_forms():
+                with (
+                    self.subTest(mode=mode, form=form),
+                    mock.patch.dict(os.environ, ambient, clear=True),
+                    listening(server_context(self.impostor), "redis") as impostor_server,
+                    listening(server_context(self.legitimate), "redis") as legitimate_server,
+                ):
+                    if mode == "sync":
+                        with self.subTest(phase="first_connect"):
+                            rejected = redis.Redis(
+                                **self._redis_kwargs(impostor_server.server_address[1], **ca_kwargs)
+                            )
+                            try:
+                                with self.assertRaises(redis.exceptions.ConnectionError):
+                                    rejected.ping()
+                            finally:
+                                rejected.close()
+                            self.assertNotIn(CANARY.encode(), b"".join(impostor_server.received))
+
+                        # First connect to legitimate, then explicit disconnect reconnect to impostor.
+                        with self.subTest(phase="disconnect_reconnect"):
+                            client = redis.Redis(
+                                **self._redis_kwargs(legitimate_server.server_address[1], **ca_kwargs)
+                            )
+                            try:
+                                self.assertTrue(client.ping())
+                                self.assertIn(CANARY.encode(), b"".join(legitimate_server.received))
+                                client.connection_pool.disconnect()
+                                legitimate_server.received.clear()
+                                legitimate_server.tls_context = server_context(self.impostor)
+                                with self.assertRaises(redis.exceptions.ConnectionError):
+                                    client.ping()
+                            finally:
+                                client.close()
+                            self.assertNotIn(CANARY.encode(), b"".join(legitimate_server.received))
+
+                        # A reconnect after a server drop also enforces the explicit CA. The sync pool
+                        # replaces the dropped connection; the async client reconnects on its one retry.
+                        with self.subTest(phase="server_drop_reconnect"):
+                            legitimate_server.tls_context = server_context(self.legitimate)
+                            legitimate_server.received.clear()
+                            retrying = redis.Redis(
+                                **self._redis_kwargs(
+                                    legitimate_server.server_address[1], retries=1, **ca_kwargs
+                                )
+                            )
+                            try:
+                                self.assertTrue(retrying.ping())
+                                self.assertIn(CANARY.encode(), b"".join(legitimate_server.received))
+                                legitimate_server.tls_context = server_context(self.impostor)
+                                legitimate_server.drop_connections()
+                                legitimate_server.received.clear()
+                                with self.assertRaises(redis.exceptions.ConnectionError):
+                                    retrying.ping()
+                            finally:
+                                retrying.close()
+                            self.assertNotIn(CANARY.encode(), b"".join(legitimate_server.received))
+                    else:
+                        async def check_async():
+                            with self.subTest(phase="first_connect"):
+                                rejected = redis.asyncio.Redis(
+                                    **self._redis_kwargs(
+                                        impostor_server.server_address[1], async_mode=True, **ca_kwargs
+                                    )
+                                )
+                                try:
+                                    with self.assertRaises(redis.exceptions.ConnectionError):
+                                        await rejected.ping()
+                                finally:
+                                    await rejected.aclose()
+                                self.assertNotIn(CANARY.encode(), b"".join(impostor_server.received))
+
+                            with self.subTest(phase="disconnect_reconnect"):
+                                client = redis.asyncio.Redis(
+                                    **self._redis_kwargs(
+                                        legitimate_server.server_address[1], async_mode=True, **ca_kwargs
+                                    )
+                                )
+                                try:
+                                    self.assertTrue(await client.ping())
+                                    self.assertIn(CANARY.encode(), b"".join(legitimate_server.received))
+                                    await client.connection_pool.disconnect()
+                                    legitimate_server.received.clear()
+                                    legitimate_server.tls_context = server_context(self.impostor)
+                                    with self.assertRaises(redis.exceptions.ConnectionError):
+                                        await client.ping()
+                                finally:
+                                    await client.aclose()
+                                self.assertNotIn(CANARY.encode(), b"".join(legitimate_server.received))
+
+                            with self.subTest(phase="server_drop_reconnect"):
+                                legitimate_server.tls_context = server_context(self.legitimate)
+                                legitimate_server.received.clear()
+                                retrying = redis.asyncio.Redis(
+                                    **self._redis_kwargs(
+                                        legitimate_server.server_address[1],
+                                        retries=1,
+                                        async_mode=True,
+                                        **ca_kwargs,
+                                    )
+                                )
+                                try:
+                                    self.assertTrue(await retrying.ping())
+                                    self.assertIn(CANARY.encode(), b"".join(legitimate_server.received))
+                                    legitimate_server.tls_context = server_context(self.impostor)
+                                    legitimate_server.drop_connections()
+                                    legitimate_server.received.clear()
+                                    with self.assertRaises(redis.exceptions.ConnectionError):
+                                        await retrying.ping()
+                                finally:
+                                    await retrying.aclose()
+                                self.assertNotIn(CANARY.encode(), b"".join(legitimate_server.received))
+
+                        asyncio.run(check_async())
+
+    def test_redis_shared_ssl_context_keeps_explicit_ca_trust_isolated(self):
+        import redis
+        import redis.asyncio
+        import redis.utils
+
+        prior_cases = (
+            (
+                "default_ambient_trust",
+                {"SSL_CERT_FILE": str(self.impostor[0]), "SSL_CERT_DIR": str(self.impostor_dir)},
+                {},
+            ),
+            (
+                "default_with_same_cafile_env",
+                {"SSL_CERT_FILE": str(self.legitimate[0]), "SSL_CERT_DIR": str(self.impostor_dir)},
+                {},
+            ),
+            (
+                "other_explicit_ca",
+                {"SSL_CERT_FILE": str(self.impostor[0]), "SSL_CERT_DIR": str(self.impostor_dir)},
+                {"ssl_ca_certs": str(self.impostor[0])},
+            ),
+            (
+                "unverified_same_ca",
+                {"SSL_CERT_FILE": str(self.impostor[0]), "SSL_CERT_DIR": str(self.impostor_dir)},
+                {"ssl_ca_certs": str(self.legitimate[0]), "ssl_cert_reqs": "none", "ssl_check_hostname": False},
+            ),
+        )
+        explicit_forms = (
+            ("file", {"ssl_ca_certs": str(self.legitimate[0])}),
+            ("folder", {"ssl_ca_path": str(self.legitimate_dir)}),
+            ("pem_data", {"ssl_ca_data": self.legitimate_pem}),
+        )
+
+        for mode in ("sync", "async"):
+            for prior_name, env, prior_kwargs in prior_cases:
+                with (
+                    self.subTest(mode=mode, prior=prior_name),
+                    mock.patch.dict(os.environ, env, clear=True),
+                    listening(server_context(self.impostor), "redis") as impostor_server,
+                    listening(server_context(self.legitimate), "redis") as legitimate_server,
+                ):
+                    if mode == "sync":
+                        prior = redis.Redis(
+                            **self._redis_kwargs(impostor_server.server_address[1], **prior_kwargs)
+                        )
+                        try:
+                            self.assertTrue(prior.ping())
+                            prior_ctx = prior.connection_pool._available_connections[0]._sock.context
+                            self.assertIn(prior_ctx, list(redis.utils._SHARED_SSL_CONTEXTS.values()))
+
+                            for form, ca_kwargs in explicit_forms:
+                                with self.subTest(form=form):
+                                    impostor_server.received.clear()
+                                    rejected = redis.Redis(
+                                        **self._redis_kwargs(impostor_server.server_address[1], **ca_kwargs)
+                                    )
+                                    try:
+                                        with self.assertRaises(redis.exceptions.ConnectionError):
+                                            rejected.ping()
+                                    finally:
+                                        rejected.close()
+                                    self.assertNotIn(CANARY.encode(), b"".join(impostor_server.received))
+
+                                    legitimate_server.tls_context = server_context(self.legitimate)
+                                    legitimate_server.received.clear()
+                                    isolated = redis.Redis(
+                                        **self._redis_kwargs(legitimate_server.server_address[1], **ca_kwargs)
+                                    )
+                                    try:
+                                        self.assertTrue(isolated.ping())
+                                        isolated_ctx = isolated.connection_pool._available_connections[0]._sock.context
+                                        self.assertIsNot(isolated_ctx, prior_ctx)
+                                        self.assertIn(isolated_ctx, list(redis.utils._SHARED_SSL_CONTEXTS.values()))
+                                        isolated.connection_pool.disconnect()
+                                        legitimate_server.received.clear()
+                                        legitimate_server.tls_context = server_context(self.impostor)
+                                        with self.assertRaises(redis.exceptions.ConnectionError):
+                                            isolated.ping()
+                                    finally:
+                                        isolated.close()
+                                    self.assertNotIn(CANARY.encode(), b"".join(legitimate_server.received))
+                        finally:
+                            prior.close()
+                    else:
+                        async def check_async():
+                            prior = redis.asyncio.Redis(
+                                **self._redis_kwargs(
+                                    impostor_server.server_address[1], async_mode=True, **prior_kwargs
+                                )
+                            )
+                            try:
+                                self.assertTrue(await prior.ping())
+                                prior_ctx = prior.connection_pool._available_connections[0].ssl_context.context
+                                self.assertIn(prior_ctx, list(redis.utils._SHARED_SSL_CONTEXTS.values()))
+
+                                for form, ca_kwargs in explicit_forms:
+                                    with self.subTest(form=form):
+                                        impostor_server.received.clear()
+                                        rejected = redis.asyncio.Redis(
+                                            **self._redis_kwargs(
+                                                impostor_server.server_address[1],
+                                                async_mode=True,
+                                                **ca_kwargs,
+                                            )
+                                        )
+                                        try:
+                                            with self.assertRaises(redis.exceptions.ConnectionError):
+                                                await rejected.ping()
+                                        finally:
+                                            await rejected.aclose()
+                                        self.assertNotIn(CANARY.encode(), b"".join(impostor_server.received))
+
+                                        legitimate_server.tls_context = server_context(self.legitimate)
+                                        legitimate_server.received.clear()
+                                        isolated = redis.asyncio.Redis(
+                                            **self._redis_kwargs(
+                                                legitimate_server.server_address[1],
+                                                async_mode=True,
+                                                **ca_kwargs,
+                                            )
+                                        )
+                                        try:
+                                            self.assertTrue(await isolated.ping())
+                                            isolated_ctx = isolated.connection_pool._available_connections[0].ssl_context.context
+                                            self.assertIsNot(isolated_ctx, prior_ctx)
+                                            self.assertIn(isolated_ctx, list(redis.utils._SHARED_SSL_CONTEXTS.values()))
+                                            await isolated.connection_pool.disconnect()
+                                            legitimate_server.received.clear()
+                                            legitimate_server.tls_context = server_context(self.impostor)
+                                            with self.assertRaises(redis.exceptions.ConnectionError):
+                                                await isolated.ping()
+                                        finally:
+                                            await isolated.aclose()
+                                        self.assertNotIn(CANARY.encode(), b"".join(legitimate_server.received))
+                            finally:
+                                await prior.aclose()
+
+                        asyncio.run(check_async())
+
+    def test_redis_default_trust_remains_available_without_explicit_ca(self):
+        import redis
+        import redis.asyncio
+        import redis.utils
+
+        ambient_cases = (
+            ("ssl_cert_file", {"SSL_CERT_FILE": str(self.impostor[0])}),
+            ("ssl_cert_dir", {"SSL_CERT_DIR": str(self.impostor_dir)}),
+        )
+        for mode in ("sync", "async"):
+            for source_name, env in ambient_cases:
+                with (
+                    self.subTest(mode=mode, source=source_name),
+                    mock.patch.dict(os.environ, env, clear=True),
+                    listening(server_context(self.legitimate), "redis") as legitimate_server,
+                    listening(server_context(self.impostor), "redis") as impostor_server,
+                    listening(server_context(self.other), "redis") as other_server,
+                ):
+                    if mode == "sync":
+                        explicit = redis.Redis(
+                            **self._redis_kwargs(
+                                legitimate_server.server_address[1],
+                                ssl_ca_certs=str(self.legitimate[0]),
+                            )
+                        )
+                        try:
+                            self.assertTrue(explicit.ping())
+                            explicit_ctx = explicit.connection_pool._available_connections[0]._sock.context
+                            self.assertIn(explicit_ctx, list(redis.utils._SHARED_SSL_CONTEXTS.values()))
+
+                            default_client = redis.Redis(
+                                **self._redis_kwargs(impostor_server.server_address[1])
+                            )
+                            try:
+                                self.assertTrue(default_client.ping())
+                                default_ctx = default_client.connection_pool._available_connections[0]._sock.context
+                                self.assertIsNot(default_ctx, explicit_ctx)
+                            finally:
+                                default_client.close()
+
+                            untrusted = redis.Redis(
+                                **self._redis_kwargs(other_server.server_address[1])
+                            )
+                            try:
+                                with self.assertRaises(redis.exceptions.ConnectionError):
+                                    untrusted.ping()
+                            finally:
+                                untrusted.close()
+                            self.assertNotIn(CANARY.encode(), b"".join(other_server.received))
+                        finally:
+                            explicit.close()
+                    else:
+                        async def check_async():
+                            explicit = redis.asyncio.Redis(
+                                **self._redis_kwargs(
+                                    legitimate_server.server_address[1],
+                                    async_mode=True,
+                                    ssl_ca_certs=str(self.legitimate[0]),
+                                )
+                            )
+                            try:
+                                self.assertTrue(await explicit.ping())
+                                explicit_ctx = explicit.connection_pool._available_connections[0].ssl_context.context
+                                self.assertIn(explicit_ctx, list(redis.utils._SHARED_SSL_CONTEXTS.values()))
+
+                                default_client = redis.asyncio.Redis(
+                                    **self._redis_kwargs(
+                                        impostor_server.server_address[1], async_mode=True
+                                    )
+                                )
+                                try:
+                                    self.assertTrue(await default_client.ping())
+                                    default_ctx = default_client.connection_pool._available_connections[0].ssl_context.context
+                                    self.assertIsNot(default_ctx, explicit_ctx)
+                                finally:
+                                    await default_client.aclose()
+
+                                untrusted = redis.asyncio.Redis(
+                                    **self._redis_kwargs(
+                                        other_server.server_address[1], async_mode=True
+                                    )
+                                )
+                                try:
+                                    with self.assertRaises(redis.exceptions.ConnectionError):
+                                        await untrusted.ping()
+                                finally:
+                                    await untrusted.aclose()
+                                self.assertNotIn(CANARY.encode(), b"".join(other_server.received))
+                            finally:
+                                await explicit.aclose()
+
+                        asyncio.run(check_async())
 
 
 if __name__ == "__main__":

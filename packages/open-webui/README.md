@@ -4,8 +4,8 @@ Disposable Arch package candidate for Open WebUI 0.14.3-1 and the fresh househol
 native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the
-sources, the private lock, the offline closures, and patches 0001–0006 and
-0013, has replaced 0008, and has added 0014, 0015, 0016, and 0017. The next
+sources, the private lock, the offline closures, and patches 0001–0006, 0010,
+and 0013, has replaced 0008, and has added 0014, 0015, 0016, and 0017. The next
 patch that `prepare()` applies, 0007, has not been redone.
 
 This candidate is not approved for production activation or publication. A
@@ -392,10 +392,11 @@ with explicit HTTPS, a CA-specific verifying SSL context, disabled environment
 proxies, and disabled redirects. The independent `open_webui_service_tls` module
 normalizes the credential-derived Redis URL with `ssl_cert_reqs=required`,
 `ssl_check_hostname=true`, and `ssl_ca_certs`, then provides the same URL to the
-sync and async Redis clients, Socket.IO, and the starsessions store. `0010-isolate-explicit-redis-trust.patch` makes the pinned redis-py 8.0.1
-sync and async clients load only the explicitly configured CA rather than adding
-it to ambient or system trust. Their upstream behavior remains unchanged when
-no explicit CA is supplied. The literal loopback IP and required IP SAN remain
+sync and async Redis clients, Socket.IO, and the starsessions store. `0010-isolate-explicit-redis-trust.patch` keeps the pinned redis-py 8.2.1
+sync and async clients trusting only the explicitly configured CA, without
+ambient or system authorities, including across reconnects and shared SSL
+contexts. Their upstream behavior remains unchanged when no explicit CA is
+supplied. The literal loopback IP and required IP SAN remain
 part of this package's transport policy; this is certificate-chain verification,
 not certificate fingerprint pinning.
 
