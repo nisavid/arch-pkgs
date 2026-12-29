@@ -4,9 +4,9 @@ Disposable Arch package candidate for Open WebUI 0.14.3-1 and the fresh househol
 native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the
-sources, the private lock, the offline closures, and patches 0001–0006, 0010,
-0011, and 0013, has replaced 0008, and has added 0014, 0015, 0016, and 0017. The
-next patch that `prepare()` applies, 0007, has not been redone.
+sources, the private lock, the offline closures, and patches 0001–0006, 0009,
+0010, 0011, and 0013, has replaced 0008, and has added 0014, 0015, 0016, and
+0017. The next patch that `prepare()` applies, 0007, has not been redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -383,13 +383,15 @@ Both certificates must have an IP subjectAltName for `127.0.0.1`. The public
 certificate files and their parent directories must be root-owned and not
 writable by either service; the private keys are readable only by the server
 that owns them. A missing or malformed trust file, plaintext endpoint, hostname
-other than `127.0.0.1`, or unsafe Redis URL query prevents startup. This candidate
-does not support Qdrant gRPC, Redis cluster or Sentinel modes, or arbitrary
-`WEBSOCKET_REDIS_OPTIONS`; leave those disabled or unset.
+other than `127.0.0.1`, credentials, path, or query in `QDRANT_URI`, or unsafe
+Redis URL query prevents startup. This candidate does not support Qdrant gRPC,
+Redis cluster or Sentinel modes, or arbitrary `WEBSOCKET_REDIS_OPTIONS`; leave
+those disabled or unset.
 
-`0009-authenticate-service-peers.patch` covers both Qdrant client constructors
-with explicit HTTPS, a CA-specific verifying SSL context, disabled environment
-proxies, and disabled redirects. The independent `open_webui_service_tls` module
+`0009-authenticate-service-peers.patch` covers both built-in Qdrant vector-store
+client constructors with explicit HTTPS, a CA-specific verifying SSL context,
+disabled environment proxies, and disabled redirects. The independent
+`open_webui_service_tls` module
 normalizes the credential-derived Redis URL with `ssl_cert_reqs=required`,
 `ssl_check_hostname=true`, and `ssl_ca_certs`, then provides the same URL to the
 sync and async Redis clients, Socket.IO, and the starsessions store. `0010-isolate-explicit-redis-trust.patch` keeps the pinned redis-py 8.2.1

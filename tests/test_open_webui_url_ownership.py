@@ -28,7 +28,7 @@ PATCH = PACKAGE / '0012-bind-url-collections-to-owner.patch'
 ROUTER = 'backend/open_webui/routers/retrieval.py'
 UTILS = 'backend/open_webui/retrieval/utils.py'
 QDRANT = 'backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py'
-# Exact bytes of the client in the 0.11.4 sdist, which 0009 and 0012 still target.
+# Exact bytes of the client in the 0.11.4 sdist, which 0012 still targets.
 QDRANT_FIXTURE = FIXTURE_ROOT / 'open-webui-0.11.4-pristine-qdrant-multitenancy.py'
 QDRANT_SHA256 = 'afee2d19757088bd87db5719882897f516dbb16ed9cfed53dceb3b2711f58b8f'
 
@@ -155,11 +155,10 @@ class URLCollectionOwnershipTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError('client source fixture digest mismatch')
         (cls.source / QDRANT).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(QDRANT_FIXTURE, cls.source / QDRANT)
-        # Apply the preceding package patches that touch these exact files. 0008 targets
-        # 0.14.3 and changes nothing that 0009 and 0012 need.
+        # Apply the preceding package patches that touch these exact files. 0008 and
+        # 0009 target 0.14.3 and change nothing that 0012 needs.
         for patch in (RAG_PATCH_0_11_4,
-                      '0007-keep-rag-credentials-external.patch',
-                      '0009-authenticate-service-peers.patch'):
+                      '0007-keep-rag-credentials-external.patch'):
             subprocess.run(['git', 'apply', '--include='+ROUTER, '--include='+UTILS,
                             '--include='+QDRANT, str(PACKAGE / patch)], cwd=cls.source, check=True,
                            capture_output=True)

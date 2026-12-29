@@ -1,9 +1,11 @@
 # Authenticate Qdrant REST peers before sending service credentials.
-# Open WebUI 0.11.4, commit 8bd8b4fac5e059578ac0c74b3c18d11139f88b7d.
-# Apply after 0008-page-qdrant-scroll.patch.
+# Open WebUI 0.14.3, commit dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5.
+# Apply after 0008-search-without-creating-indexes.patch.
+diff --git a/backend/open_webui/retrieval/vector/dbs/qdrant.py b/backend/open_webui/retrieval/vector/dbs/qdrant.py
+index 00b92ee..e029b52 100644
 --- a/backend/open_webui/retrieval/vector/dbs/qdrant.py
 +++ b/backend/open_webui/retrieval/vector/dbs/qdrant.py
-@@ -4,7 +4,7 @@
+@@ -4,7 +4,7 @@ NOTE: This vector database integration is community-supported and maintained on
  
  import logging
  from typing import Any, Optional
@@ -12,7 +14,7 @@
  
  from open_webui.config import (
      QDRANT_API_KEY,
-@@ -52,26 +52,12 @@
+@@ -54,27 +54,11 @@ class QdrantClient(VectorDBBase):
              self.client = None
              return
  
@@ -27,6 +29,7 @@
 -                port=http_port,
 -                grpc_port=self.GRPC_PORT,
 -                prefer_grpc=self.PREFER_GRPC,
+-                https=parsed.scheme == 'https' if parsed.scheme in ('http', 'https') else None,
 -                api_key=self.QDRANT_API_KEY,
 -                timeout=self.QDRANT_TIMEOUT,
 -            )
@@ -41,13 +44,14 @@
 +            api_key=self.QDRANT_API_KEY,
 +            timeout=self.QDRANT_TIMEOUT,
 +        )
-+
  
      def _result_to_get_result(self, points) -> GetResult:
          ids = []
+diff --git a/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py b/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py
+index db2f6cd..a5e299a 100644
 --- a/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py
 +++ b/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py
-@@ -4,7 +4,7 @@
+@@ -4,7 +4,7 @@ NOTE: This vector database integration is community-supported and maintained on
  
  import logging
  from typing import Any, Dict, List, Optional, Tuple
@@ -56,7 +60,7 @@
  
  import grpc
  from open_webui.config import (
-@@ -59,26 +59,10 @@
+@@ -59,27 +59,10 @@ class QdrantClient(VectorDBBase):
          if not self.QDRANT_URI:
              raise ValueError('QDRANT_URI is not set. Please configure it in the environment variables.')
  
@@ -71,6 +75,7 @@
 -                port=http_port,
 -                grpc_port=self.GRPC_PORT,
 -                prefer_grpc=self.PREFER_GRPC,
+-                https=parsed.scheme == 'https' if parsed.scheme in ('http', 'https') else None,
 -                api_key=self.QDRANT_API_KEY,
 -                timeout=self.QDRANT_TIMEOUT,
 -            )
