@@ -5,8 +5,8 @@ native-RAG boundary.
 
 **This recipe does not build yet.** The 0.14.3 re-baseline has moved the
 sources, the private lock, the offline closures, and patches 0001–0006, 0010,
-and 0013, has replaced 0008, and has added 0014, 0015, 0016, and 0017. The next
-patch that `prepare()` applies, 0007, has not been redone.
+0011, and 0013, has replaced 0008, and has added 0014, 0015, 0016, and 0017. The
+next patch that `prepare()` applies, 0007, has not been redone.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -496,14 +496,16 @@ on.
 
 ## Closed-Route Administrator Commissioning
 
-The 0.11.4-4 candidate requires an administrator in the database before startup
-completes. An empty database, a restore without an administrator, or a failed
-bootstrap stops startup before the listener is ready, even when a tailnet route
-already exists. Ordinary account creation through password signup, trusted
-headers, LDAP, or OAuth also requires an existing administrator. Only the
-credential-driven startup path can create the initial administrator; it accepts
-that exception only for an empty users table. This invariant does not depend on
-a separate commissioning marker or on the persisted signup setting.
+The packaged service requires an unarchived administrator in the database before
+startup completes. An empty database, a database whose administrators are all
+archived, a restore without an unarchived administrator, or a failed bootstrap
+stops startup before the listener is ready, even when a tailnet route already
+exists. Ordinary account creation through password signup, trusted headers,
+LDAP, OAuth, SAML, or SCIM also requires an existing unarchived administrator.
+Only the credential-driven startup path can create the initial administrator; it
+accepts that exception only when the user table has no rows, including archived
+users. This invariant does not depend on a separate commissioning marker or on
+the persisted signup setting.
 
 The first start happens while no route is published: no tailnet serve
 configuration and no Caddy route. Complete [Tailnet Route](#tailnet-route)
@@ -518,19 +520,19 @@ identity is verified.
 
 The helper signs in over the Unix socket and verifies exactly one intended
 administrator before it changes anything. It then changes the password through
-the exact 0.11 API, proves the bootstrap password no longer works, proves the
-final password works, verifies the sole administrator again, and verifies
-signup is false. Since 0.11.1 a password change revokes every session issued
-in the same whole second, so the helper waits for the next second before it
-signs in with the final password. After it succeeds, consume and remove every bootstrap input
-and temporary drop-in, restart `open-webui.service` normally, repeat the
-postconditions, and only then publish the tailnet route
-([Tailnet Route](#tailnet-route) step 4).
+`/api/v1/auths/update/password`, verifies the bootstrap password is refused,
+verifies the final password works, verifies the sole administrator again, and
+verifies signup is false. The helper was written for 0.11 and still matches
+0.14.3 under the packaged defaults (`ENABLE_BEARER_SESSIONS=true`,
+`ENABLE_MFA=false`); its one-second wait after changing the password is a
+harmless holdover from 0.11's whole-second revocation. After it succeeds,
+consume and remove every bootstrap input and temporary drop-in, restart
+`open-webui.service` normally, repeat the postconditions, and only then publish
+the tailnet route ([Tailnet Route](#tailnet-route) step 4).
 
 The launcher clears inherited `WEBUI_ADMIN_EMAIL`, `WEBUI_ADMIN_NAME`, and
 `WEBUI_ADMIN_PASSWORD`; environment-file overrides cannot replace the protected
-credentials. A missing, empty, or partial bootstrap set cannot reopen remote
-first-user registration. Existing administrator accounts restart normally
+credentials. Existing unarchived administrator accounts restart normally
 without any bootstrap credentials.
 
 If startup reports that an administrator is required, stop the retry loop with
@@ -538,10 +540,10 @@ If startup reports that an administrator is required, stop the retry loop with
 a commissioned database, or repeat this commissioning procedure with a complete
 protected credential set for an intentionally new database. Then run
 `sudo systemctl start open-webui.service` and verify the administrator before
-publishing the route. Do not enable public signup as a recovery step. The
-existing sole-user role repair in a configured OAuth provider and SCIM's
-bearer-authorized provisioning are separate trusted workflows; this guard does
-not redefine those authorities.
+publishing the route. Do not enable public signup as a recovery step. SCIM user
+provisioning shares the same insertion path and therefore requires an existing
+unarchived administrator as well. The existing sole-user role repair in a
+configured OAuth or SAML provider stays a separate trusted workflow.
 
 ## Tailnet Route
 
