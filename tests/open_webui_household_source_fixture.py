@@ -11,7 +11,9 @@ FIXTURE_ROOT = REPO_ROOT / "tools" / "fixtures" / "open-webui-household"
 # (sha256 1f1a3166...97be0) serves the patches that still target that release.
 # In the 0.14.3 bundle, subagents.py, timers.py, and tool_approval.py come from
 # the upstream commit that 0005 names, whose copies of the other files are the
-# same as the sdist's.
+# same as the sdist's. models/apps.py, socket/apps.py, utils/automations.py,
+# and utils/headers.py come from the same 0.14.3 release for the machine
+# tunnel, forwarded-auth, and app-reconnection tests.
 # To regenerate a bundle, write a GNU-format tar with Python's tarfile: every
 # file plus its parent directories, sorted by name, mtime 0, uid and gid 0,
 # empty user and group names, modes 0755 and 0644. Then compress it with
@@ -39,20 +41,24 @@ SOURCE_BUNDLES = {
     ),
     "0.14.3": (
         FIXTURE_ROOT / "open-webui-0.14.3-pristine-patch-preimages.tar.gz",
-        "9d7ad74c8c79442a21d1d49634ff92f0d0fa146e8c34f01f056dba710e5c2428",
+        "02f2a7dd61e8833e2ee4c8c9f4938da555b851a5016b8418fab66ed047d05e71",
         frozenset(
             {
                 "backend/open_webui/main.py",
+                "backend/open_webui/models/apps.py",
                 "backend/open_webui/retrieval/external.py",
                 "backend/open_webui/retrieval/models/external.py",
                 "backend/open_webui/retrieval/utils.py",
                 "backend/open_webui/routers/mcp.py",
                 "backend/open_webui/routers/retrieval.py",
+                "backend/open_webui/socket/apps.py",
                 "backend/open_webui/tools/builtin.py",
                 "backend/open_webui/tools/knowledge_fs.py",
                 "backend/open_webui/tools/visualizations.py",
+                "backend/open_webui/utils/automations.py",
                 "backend/open_webui/utils/chat_id.py",
                 "backend/open_webui/utils/context_compaction.py",
+                "backend/open_webui/utils/headers.py",
                 "backend/open_webui/utils/middleware.py",
                 "backend/open_webui/utils/misc.py",
                 "backend/open_webui/utils/models.py",

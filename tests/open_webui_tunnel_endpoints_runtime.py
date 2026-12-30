@@ -134,7 +134,7 @@ def add_tunnel_endpoints_fixture(source_root: Path) -> None:
 
 
 def materialize_patched_0_14_3_tree() -> tuple[tempfile.TemporaryDirectory, Path]:
-    """Materialize v0.14.3 with the recipe's 0.14.3 backend patches applied."""
+    """Materialize v0.14.3 with patches 0004, 0005 (and gate module), 0006, 0014, and 0015."""
     temporary, source_root = epoch_rt.materialize_source()
     try:
         copy_rt.add_supplement(source_root)

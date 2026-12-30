@@ -235,6 +235,18 @@ not replace the integrated acceptance and promotion gates above.
   default. The switch turns this machine connection on, and Open Terminal does
   not isolate people who share a computer (see its own `SECURITY.md`).
 
+  A computer added by address or over SSH whose "Open WebUI Access" switch is
+  on has this access as the person whose chat or terminal it serves, whether or
+  not that person is signed in. The service opens the connection when a chat,
+  terminal, timer, or helper agent of theirs uses the computer, and keeps it
+  open. Signing out of Open WebUI does not end this access.
+
+  After a restart or a restore, the service opens the connection again the next
+  time the computer is used, if the connection is enabled and the switch is
+  still on in the database. After a restore, people sign in again before they
+  use a chat or terminal. A timer needs no sign-in when the connection does not
+  use Session authentication; when the connection uses it, a timer's call fails.
+
   The endpoint limit covers requests that reach Open WebUI through the machine
   connection. It does not cover the Tether app's own sign-in. Tether signs in as
   the person and shows Open WebUI in its window, so that sign-in has nearly the
@@ -242,7 +254,21 @@ not replace the integrated acceptance and promotion gates above.
   account, not an administrator's; nothing enforces that. The sign-in lasts up
   to 90 days by default. Signing out in Tether while Open WebUI can be reached,
   or changing the person's password, ends it. Turning Tether off in the admin
-  settings disconnects the computer but does not end the sign-in.
+  settings disconnects the computer within 15 seconds but does not end the
+  sign-in.
+
+  A computer linked with Tether has this machine-connection access the whole
+  time it is connected. It ends when the person unlinks the computer in Tether
+  and it disconnects. It also ends within 15 seconds after Tether's sign-in ends
+  (a restore ends it too), an administrator turns Tether off, or an
+  administrator removes an ordinary account's Tether permission.
+
+  Session authentication and cookie forwarding, on a tool server or machine
+  connection, give that server a credential that acts as the person using it.
+  Whoever runs the server can then act as that person in Open WebUI, beyond the
+  tools above, until the credential expires or is revoked. Only an administrator
+  can turn either on, and neither is on by default. Use them only for a server
+  that you trust with the account of everyone who uses it.
 
   An instance whose database was first created without the endpoint-restriction
   defaults keeps its stored values, so an administrator must set the limit
@@ -486,6 +512,10 @@ to its state at backup time, including passwords, second-factor settings,
 connections, and stored links such as channel webhooks, published calendar
 links, and automation webhooks. Afterward, check anything you had changed or
 removed since the backup.
+
+Apps are off by default, and this package was not checked with apps on. With
+apps on, the service reconnects after a restore to every app that was active
+when the backup was made.
 
 After a restore, a coding-agent conversation from before it cannot be resumed.
 The next message in that chat starts a new one, and approvals that were still
