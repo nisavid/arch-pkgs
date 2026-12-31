@@ -1610,7 +1610,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
     def test_operator_notes_describe_only_the_disposable_candidate(self):
         notes = read(OPEN_WEBUI / "README.md")
 
-        self.assertIn("Open WebUI 0.11.4", notes)
+        self.assertIn("Open WebUI 0.14.3", notes)
         self.assertIn("not approved for production activation or publication", notes)
         self.assertIn("/run/open-webui/open-webui.sock", notes)
         self.assertIn("open-webui-session-epoch-ledger reserve", notes)

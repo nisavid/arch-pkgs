@@ -81,10 +81,21 @@ not replace the integrated acceptance and promotion gates above.
   win over both environment files, so a later edit to a persistent setting in
   either file, or a package update, does not change it on an existing
   instance; change those in the admin UI, or start from a fresh data
-  directory. The zembed query and document prefixes are not persistent:
-  Open WebUI reads them from the environment at every start, so keep the
-  profile in place for the life of the instance, including across upgrades
-  and restores, and do not change the prefixes once documents are embedded.
+  directory. `RAG_EMBEDDING_QUERY_PREFIX` and `RAG_EMBEDDING_CONTENT_PREFIX`
+  are also persistent settings. The first start on a version that stores them,
+  including 0.14.3, copies both from the environment into the database; after
+  that, the stored values win, and later edits in the profile change nothing.
+  If that first start runs without the prefixes in the environment, the
+  database holds empty prefixes, and adding them to the profile later changes
+  nothing. An administrator must then set them in Open WebUI before anything
+  is embedded. View or change the prefixes in the admin settings under
+  Documents, in the Embedding section, under Advanced ("Query Prefix" and
+  "Content Prefix"); see [zembed Prefixes](#zembed-prefixes) for how to set
+  the zembed ones. Do not change the prefixes once documents are embedded.
+  Keep the profile in place for the life of the instance, including across
+  upgrades and restores. Open WebUI reads the embedding and reranking API keys
+  only from the environment, never from the database, and the profile is where
+  they are set; the same holds for `CORS_ALLOW_ORIGIN` when set there.
 - Open WebUI stores no secret for its model connections while the profile's
   `OPENAI_API_KEYS` is empty; a key set there becomes a persistent setting in
   its database. The package keeps the embedding and reranking API-key settings
@@ -472,12 +483,34 @@ double-quoted string that spans lines, which systemd reads with its newlines
 intact. `RAG_EMBEDDING_PREFIX_FIELD_NAME` stays unset, so Open WebUI sends no
 `input_type` request field.
 
-Open WebUI 0.11.4 joins a prefix directly to the text. Settings can only
+Open WebUI 0.14.3 joins a prefix directly to the text. Settings can only
 prefix, so the wrapper's closing `<|im_end|>` and newline are not sent. The
 zembed semantic canary in
 [Acceptance-deploy the Open WebUI household candidate set](https://github.com/nisavid/arch-pkgs/issues/89)
 decides whether this is enough. If it fails, the result is escalated for a
 decision; neither a formatting adapter nor threshold tuning replaces it.
+
+To set these two prefixes on an instance whose database already holds other
+or empty values, use the admin settings. An administrator can see and change
+the prefixes under Documents, in the Embedding section, under Advanced
+("Query Prefix" and "Content Prefix"). Those two form fields hold a single
+line. Text typed or pasted there loses its newlines. The zembed prefixes
+contain newlines, so they cannot be entered there, and editing a stored zembed
+prefix there removes its newlines. Saving the page without editing the two
+fields keeps the newlines intact.
+
+Instead, in the admin settings under Database, "Import Config" takes a JSON
+file that sets both prefixes with their newlines. A file with only these two
+keys changes only these two settings and takes effect without a restart:
+
+```json
+{
+  "rag.embedding_query_prefix": "<|im_start|>system\nquery<|im_end|>\n<|im_start|>user\n",
+  "rag.embedding_content_prefix": "<|im_start|>system\ndocument<|im_end|>\n<|im_start|>user\n"
+}
+```
+
+In JSON, each `\n` is a real newline.
 
 ## Session Epoch
 
