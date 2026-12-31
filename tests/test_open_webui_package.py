@@ -77,7 +77,6 @@ HOUSEHOLD_PROFILE_KEYS = frozenset(
         "RAG_EXTERNAL_RERANKER_URL",
         "RAG_RERANKING_BATCH_SIZE",
         "ENABLE_CALENDAR",
-        "ENABLE_EVALUATION_ARENA_MODELS",
         "ENABLE_RETRIEVAL_QUERY_GENERATION",
     }
 )
@@ -114,7 +113,6 @@ PACKAGED_DEFAULT_KEYS = frozenset(
         "ENABLE_FUNCTIONS",
         "ENABLE_TOOL_SERVERS",
         "ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS",
-        "ENABLE_DIRECT_CONNECTIONS",
         "ENABLE_OPENAI_API_PASSTHROUGH",
         "ENABLE_FORWARD_USER_INFO_HEADERS",
         "ENABLE_VERSION_UPDATE_CHECK",
@@ -1369,6 +1367,18 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             settings["ReadWritePaths"], ["/var/lib/open-webui -/run/open-webui"]
         )
         self.assertNotIn("ExecStartPost", settings)
+
+    def test_recipe_installs_the_tmpfiles_rules_the_unit_names(self):
+        self.assertIn(
+            'install -Dm644 "${srcdir}/open-webui.tmpfiles" \\\n'
+            '    "${pkgdir}/usr/lib/tmpfiles.d/open-webui.conf"',
+            read(OPEN_WEBUI / "PKGBUILD"),
+        )
+        self.assertIn(
+            "\nExecStartPre=+/usr/bin/systemd-tmpfiles --create"
+            " --prefix=/run/open-webui open-webui.conf\n",
+            read(OPEN_WEBUI / "open-webui.service"),
+        )
 
     def test_service_reads_the_optional_household_profile_last(self):
         service = read(OPEN_WEBUI / "open-webui.service")

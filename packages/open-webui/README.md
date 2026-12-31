@@ -306,7 +306,7 @@ not replace the integrated acceptance and promotion gates above.
 - Signup, API keys, server-side package installation, profile-image URL
   forwarding, code execution/interpreter, automations, and update checks are
   disabled by the packaged baseline. The household profile also turns off the
-  calendar, evaluation arena models, and retrieval query generation.
+  calendar and retrieval query generation.
 - Replies to shared chats are turned off, in team folders too; people can still
   read and clone them.
 
