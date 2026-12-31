@@ -1,16 +1,26 @@
-# Bind automatically generated URL/YouTube collections to their authenticated owner.
-# Open WebUI commit: 8bd8b4fac5e059578ac0c74b3c18d11139f88b7d
-# Open WebUI 0.11.4 sdist SHA-256: 1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0
-# Apply after 0001-0009 and 0011; leave pristine evidence fixtures unchanged.
+# Bind automatically generated URL and YouTube collections to their authenticated owner.
+# Open WebUI commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
+# Open WebUI 0.14.3 sdist SHA-256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89
+# Applies after 0005, 0007, 0008, and 0009 (and the rest of the recipe order before 0012).
+# Rule: automatically generated web and YouTube collections use owner-bound names
+# url-<32 hex owner digest>-<26 hex URL digest> (63 characters), pass write
+# authorization for both generated and supplied names before vector storage,
+# record server-supplied created_by metadata overriding loader metadata, route
+# under the Qdrant multitenancy hash-based physical collection with the logical
+# name as tenant ID, and keep the reserved url- namespace owner-scoped regardless
+# of ENABLE_RETRIEVAL_UNSCOPED_COLLECTIONS.
+# tests/test_open_webui_url_ownership.py covers this behavior.
+
 diff --git a/backend/open_webui/retrieval/utils.py b/backend/open_webui/retrieval/utils.py
+index 1d226dd..4975fa4 100644
 --- a/backend/open_webui/retrieval/utils.py
 +++ b/backend/open_webui/retrieval/utils.py
-@@ -1309,6 +1309,18 @@
-         return predict
+@@ -1383,6 +1383,18 @@ async def require_app_document_retrieval(app) -> None:
+     await require_reranked_retrieval(await get_app_reranking_function(app))
  
  
 +def _url_collection_owner_prefix(user_id: str) -> str:
-+    # Fixed-width owner scope: never truncate the caller's identity to fit a name.
++    # Fixed-width owner scope: keep the complete user ID in the owner digest.
 +    owner = hashlib.sha256(user_id.encode()).hexdigest()[:32]
 +    return f'url-{owner}-'
 +
@@ -24,7 +34,20 @@ diff --git a/backend/open_webui/retrieval/utils.py b/backend/open_webui/retrieva
  # UUIDs, SHA-256 digests, and prefixed variants thereof all fit [A-Za-z0-9_-].
  # Anything else cannot be a real Open WebUI collection and could break out of
  # a Milvus expression literal.
-@@ -1331,6 +1343,7 @@
+@@ -1417,6 +1429,12 @@ async def has_access_to_collection(collection_name: str, user: UserModel, access
+             )
+         elif resolved_name.startswith('user-memory-'):
+             has_access = resolved_name == f'user-memory-{user.id}'
++        elif resolved_name.startswith('url-') or re.match(r'[-_]*url[-_]', collection_name, re.IGNORECASE):
++            # Reserve url- and its backend-normalized aliases to canonical owner-bound names.
++            has_access = bool(
++                re.fullmatch(r'url-[0-9a-f]{32}-[0-9a-f]{26}', collection_name)
++                and collection_name.startswith(_url_collection_owner_prefix(user.id))
++            )
+         elif resolved_name.startswith('web-search-'):
+             has_access = resolved_name.startswith(f'web-search-{user.id}-')
+         else:
+@@ -1444,6 +1462,7 @@ async def filter_accessible_collections(
        - any name with characters outside [A-Za-z0-9_-] → rejected
        - file-*          → validated via has_access_to_file
        - user-memory-*   → must match user's own memory collection
@@ -32,33 +55,19 @@ diff --git a/backend/open_webui/retrieval/utils.py b/backend/open_webui/retrieva
        - web-search-*    → ephemeral per-query collections, owner-bound to web-search-{user.id}-*
        - knowledge-bases → always denied (system meta-collection)
        - everything else → if the name matches a knowledge base, validated
-@@ -1364,6 +1377,14 @@
-                 validated.add(name)
-         elif name.startswith('user-memory-'):
-             if name == f'user-memory-{user.id}':
-+                validated.add(name)
-+        elif re.match(r'[-_]*url[-_]', name, re.IGNORECASE):
-+            # Reserve aliases too: Milvus replaces hyphens with underscores;
-+            # Weaviate also strips edge underscores and capitalizes the name.
-+            if (
-+                re.fullmatch(r'url-[0-9a-f]{32}-[0-9a-f]{26}', name)
-+                and name.startswith(_url_collection_owner_prefix(user.id))
-+            ):
-                 validated.add(name)
-         elif name.startswith('web-search-'):
-             # Ephemeral per-query collections, owner-bound: process_web_search mints
 diff --git a/backend/open_webui/routers/retrieval.py b/backend/open_webui/routers/retrieval.py
+index 8a5b275..b7b61a2 100644
 --- a/backend/open_webui/routers/retrieval.py
 +++ b/backend/open_webui/routers/retrieval.py
-@@ -71,6 +71,7 @@
- from open_webui.retrieval.utils import (
-     build_loader_from_config,
-     get_loader_config,
+@@ -84,6 +84,7 @@ from open_webui.retrieval.utils import (
+     RERANKING_CONFIG_KEYS,
+     get_app_reranking_function,
+     get_external_reranker,
 +    get_url_collection_name,
-     filter_accessible_collections,
-     get_content_from_url,
-     get_embedding_function,
-@@ -2485,9 +2486,8 @@
+     is_media_content_type,
+     is_youtube_url,
+     query_collection,
+@@ -2269,9 +2270,8 @@ async def process_web(
          if process:
              collection_name = form_data.collection_name
              if not collection_name:
@@ -68,9 +77,9 @@ diff --git a/backend/open_webui/routers/retrieval.py b/backend/open_webui/router
 +                collection_name = get_url_collection_name(user.id, form_data.url)
 +            await _validate_collection_access([collection_name], user, access_type='write')
  
-             if not config.BYPASS_WEB_SEARCH_EMBEDDING_AND_RETRIEVAL:
-                 await run_in_threadpool(
-@@ -2496,6 +2496,7 @@
+             if not config['web.search.bypass_embedding_and_retrieval']:
+                 await save_docs_to_vector_db(
+@@ -2279,6 +2279,7 @@ async def process_web(
                      docs,
                      collection_name,
                      config,
@@ -79,9 +88,10 @@ diff --git a/backend/open_webui/routers/retrieval.py b/backend/open_webui/router
                      add=(not overwrite),
                      user=user,
 diff --git a/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py b/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py
+index a5e299a..e90aa3b 100644
 --- a/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py
 +++ b/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py
-@@ -138,8 +138,11 @@
+@@ -124,8 +124,11 @@ class QdrantClient(VectorDBBase):
          elif collection_name.startswith('web-search-'):
              return self.WEB_SEARCH_COLLECTION, tenant_id
  

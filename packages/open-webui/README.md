@@ -3,10 +3,9 @@
 Disposable Arch package candidate for Open WebUI 0.14.3-1 and the fresh household
 native-RAG boundary.
 
-**This recipe does not build yet.** The 0.14.3 re-baseline has moved the
-sources, the private lock, the offline closures, and patches 0001–0007, 0009,
-0010, 0011, and 0013, has replaced 0008, and has added 0014, 0015, 0016, and
-0017. The last patch that `prepare()` applies, 0012, has not been redone.
+**This 0.14.3-1 package has not been built yet.** The recipe carries the 0.14.3
+sources, private Python lock, offline dependency closures, and patches
+0001–0017.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;

@@ -5,40 +5,18 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_ROOT = REPO_ROOT / "tools" / "fixtures" / "open-webui-household"
-# Each bundle holds the listed files, byte for byte, from the Open WebUI sdist
-# of its version, with the open_webui-<version>/ prefix dropped. The 0.14.3
-# sdist is the one that packages/open-webui/PKGBUILD pins; the 0.11.4 one
-# (sha256 1f1a3166...97be0) serves the patches that still target that release.
-# In the 0.14.3 bundle, subagents.py, timers.py, and tool_approval.py come from
-# the upstream commit that 0005 names, whose copies of the other files are the
-# same as the sdist's. models/apps.py, socket/apps.py, utils/automations.py,
-# and utils/headers.py come from the same 0.14.3 release for the machine
-# tunnel, forwarded-auth, and app-reconnection tests.
+# The bundle holds the listed files, byte for byte, from the Open WebUI 0.14.3
+# sdist that packages/open-webui/PKGBUILD pins, with the open_webui-0.14.3/
+# prefix dropped. In this bundle, subagents.py, timers.py, and tool_approval.py
+# come from the upstream commit that 0005 names, whose copies of the other
+# files are the same as the sdist's. models/apps.py, socket/apps.py,
+# utils/automations.py, and utils/headers.py come from the same 0.14.3 release
+# for the machine tunnel, forwarded-auth, and app-reconnection tests.
 # To regenerate a bundle, write a GNU-format tar with Python's tarfile: every
 # file plus its parent directories, sorted by name, mtime 0, uid and gid 0,
 # empty user and group names, modes 0755 and 0644. Then compress it with
 # `gzip -n -6`.
 SOURCE_BUNDLES = {
-    "0.11.4": (
-        FIXTURE_ROOT / "open-webui-0.11.4-pristine-patch-preimages.tar.gz",
-        "0f9d6e793b0a5754ab4059a821555eda9ac1fb587a584ec915246b3d691fc4c2",
-        frozenset(
-            {
-                "backend/open_webui/__init__.py",
-                "backend/open_webui/main.py",
-                "backend/open_webui/models/config.py",
-                "backend/open_webui/retrieval/models/external.py",
-                "backend/open_webui/retrieval/utils.py",
-                "backend/open_webui/routers/retrieval.py",
-                "backend/open_webui/tools/builtin.py",
-                "backend/open_webui/utils/auth.py",
-                "backend/open_webui/utils/middleware.py",
-                "backend/open_webui/utils/tools.py",
-                "src/lib/apis/retrieval/index.ts",
-                "src/lib/components/admin/Settings/Documents.svelte",
-            }
-        ),
-    ),
     "0.14.3": (
         FIXTURE_ROOT / "open-webui-0.14.3-pristine-patch-preimages.tar.gz",
         "02f2a7dd61e8833e2ee4c8c9f4938da555b851a5016b8418fab66ed047d05e71",
@@ -70,18 +48,10 @@ SOURCE_BUNDLES = {
         ),
     ),
 }
-# Patch 0012 still targets 0.11.4, so its tests compose it with the forms that 0005
-# and 0007 had there; no test uses the 0.11.4 form of 0005's gate module or of 0006.
-RAG_PATCH_0_11_4 = FIXTURE_ROOT / "0005-require-qualified-reranking-0.11.4.patch"
-RAG_GATE_0_11_4 = FIXTURE_ROOT / "open-webui-0.11.4-rag-gate.py"
-SESSION_EPOCH_PATCH_0_11_4 = FIXTURE_ROOT / "0006-enforce-session-epoch-0.11.4.patch"
-EXTERNAL_CREDENTIALS_PATCH_0_11_4 = (
-    FIXTURE_ROOT / "0007-keep-rag-credentials-external-0.11.4.patch"
-)
 
 
 def materialize_exact_open_webui_source(
-    version: str = "0.11.4",
+    version: str = "0.14.3",
 ) -> tuple[tempfile.TemporaryDirectory, Path]:
     bundle, expected_digest, expected_files = SOURCE_BUNDLES[version]
     digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
