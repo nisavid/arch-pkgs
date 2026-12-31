@@ -3,7 +3,7 @@
 Disposable Arch package candidate for Open WebUI 0.14.3-2 and the fresh household
 native-RAG boundary.
 
-**This 0.14.3-2 package has not been built yet.** The recipe carries the 0.14.3
+The recipe carries the 0.14.3
 sources, private Python lock, offline dependency closures, and patches
 0001–0017.
 
