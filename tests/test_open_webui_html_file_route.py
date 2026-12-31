@@ -160,7 +160,11 @@ class HtmlFileRoutePatchFileTests(unittest.TestCase):
         self.assertIn("Open WebUI 0.14.3 sdist SHA-256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89", header)
         self.assertIn(EXPECTED_CSP, header)
         self.assertIn(EXPECTED_X_CONTENT_TYPE_OPTIONS, header)
-        self.assertEqual(re.findall(r"^diff --git a/(\S+) b/\1$", patch, re.MULTILINE), [FILES_ROUTER])
+        # Compare whole lines, so a renamed, added, or deleted file fails too.
+        self.assertEqual(
+            re.findall(r"^(?:diff --git|---|\+\+\+) .*$", patch, re.MULTILINE),
+            [f"diff --git a/{FILES_ROUTER} b/{FILES_ROUTER}", f"--- a/{FILES_ROUTER}", f"+++ b/{FILES_ROUTER}"],
+        )
         self.assertEqual(len(re.findall(r"^@@ ", patch, re.MULTILINE)), 1)
 
 

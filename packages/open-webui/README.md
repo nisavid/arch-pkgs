@@ -418,10 +418,10 @@ Both certificates must have an IP subjectAltName for `127.0.0.1`. The public
 certificate files and their parent directories must be root-owned and not
 writable by either service; the private keys are readable only by the server
 that owns them. A missing or malformed trust file, plaintext endpoint, hostname
-other than `127.0.0.1`, credentials, path, or query in `QDRANT_URI`, or unsafe
-Redis URL query prevents startup. This candidate does not support Qdrant gRPC,
-Redis cluster or Sentinel modes, or arbitrary `WEBSOCKET_REDIS_OPTIONS`; leave
-those disabled or unset.
+other than `127.0.0.1`, credentials, a non-root path, or query in
+`QDRANT_URI`, or unsafe Redis URL query prevents startup. This candidate does
+not support Qdrant gRPC, Redis cluster or Sentinel modes, or arbitrary
+`WEBSOCKET_REDIS_OPTIONS`; leave those disabled or unset.
 
 `0009-authenticate-service-peers.patch` covers both built-in Qdrant vector-store
 client constructors with explicit HTTPS, a CA-specific verifying SSL context,

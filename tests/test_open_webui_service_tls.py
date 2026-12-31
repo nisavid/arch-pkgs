@@ -1,8 +1,9 @@
 """Package TLS policy and real client/server authentication regressions.
 
-The integration cases require the package's qdrant-client, redis,
-python-socketio, and starsessions dependencies. No running services or real
-credentials are used: disposable listeners receive a synthetic canary only.
+The Qdrant wrapper handshake cases require the package's qdrant-client. The
+cross-client handshake cases also require redis, python-socketio, and
+starsessions. No running services or real credentials are used: disposable
+listeners receive a synthetic canary only.
 """
 
 import asyncio
@@ -221,6 +222,12 @@ class PolicyTests(TLSFixtures, unittest.TestCase):
             query = parse_qs(urlsplit(os.environ["REDIS_URL"]).query)
             self.assertEqual(query, {"ssl_cert_reqs": ["required"], "ssl_check_hostname": ["true"], "ssl_ca_certs": [str(self.legitimate[0])]})
 
+    def test_qdrant_uri_may_end_with_the_root_slash(self):
+        uri = "https://127.0.0.1:6333/"
+        with mock.patch.dict(os.environ, self.environment() | {"QDRANT_URI": uri}, clear=True):
+            TLS.configure_environment()
+            self.assertEqual(TLS.qdrant_client_options(uri)["url"], uri)
+
     def test_invalid_transport_options_fail_without_printing_credentials(self):
         cases = [
             {"QDRANT_URI": ""},
@@ -233,7 +240,7 @@ class PolicyTests(TLSFixtures, unittest.TestCase):
             {"REDIS_URL": f"redis://:{CANARY}@127.0.0.1:6379"},
             {"REDIS_URL": f"rediss://:{CANARY}@localhost:6379"},
             {"QDRANT_CA_CERT": str(self.root / "missing")},
-            {"QDRANT_CA_CERT": "relative.pem"},
+            {"QDRANT_CA_CERT": os.path.relpath(self.legitimate[0])},
             {"VALKEY_CA_CERT": str(self.root / "missing")},
             {"VALKEY_CA_CERT": str(self.root / "invalid.pem")},
             {"QDRANT_CA_CERT": str(self.root / "invalid.pem")},
@@ -253,7 +260,7 @@ class PolicyTests(TLSFixtures, unittest.TestCase):
     def test_qdrant_has_an_explicit_verifying_context_and_no_proxy_or_redirects(self):
         with mock.patch.dict(
             os.environ,
-            self.environment() | {"SSL_CERT_FILE": str(self.impostor[0]), "SSL_CERT_DIR": str(self.root)},
+            self.environment() | {"SSL_CERT_FILE": str(self.impostor[0]), "SSL_CERT_DIR": str(self.impostor_dir)},
             clear=True,
         ):
             options = TLS.qdrant_client_options(os.environ["QDRANT_URI"])
@@ -528,6 +535,7 @@ class QdrantClientHandshakeTests(TLSFixtures, unittest.TestCase):
         super().setUpClass()
         cls.ca_cert, cls.ca_leaf = ca_and_leaf(cls.root, "legit-chain", "IP:127.0.0.1")
         cls.other_ca_cert, cls.other_ca_leaf = ca_and_leaf(cls.root, "other-chain", "IP:127.0.0.1")
+        cls.other_ca_dir = ca_directory(cls.root, "other-chain", cls.other_ca_cert)
         cls.wrong_ip_ca, cls.wrong_ip_leaf = ca_and_leaf(cls.root, "wrong-ip", "IP:127.0.0.2")
         cls.dns_only_ca, cls.dns_only_leaf = ca_and_leaf(cls.root, "dns-only", "DNS:localhost")
         cls.patched_root = cls.root / "patched-open-webui"
@@ -589,10 +597,15 @@ class QdrantClientHandshakeTests(TLSFixtures, unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         with mock.patch.dict(sys.modules, stubs):
             spec.loader.exec_module(module)
-        return module.QdrantClient()
+        # Let any thread that the constructor starts finish, so that a connection
+        # it makes is counted before the caller checks its listeners.
+        before = set(threading.enumerate())
+        wrapper = module.QdrantClient()
+        for thread in set(threading.enumerate()) - before:
+            thread.join(timeout=5)
+        return wrapper
 
     def test_patched_clients_verify_ca_chain_ip_san_upload_and_reconnects(self):
-        import time
         import warnings
         from qdrant_client.http.exceptions import ResponseHandlingException
         from qdrant_client.http.models import PointStruct
@@ -609,32 +622,31 @@ class QdrantClientHandshakeTests(TLSFixtures, unittest.TestCase):
             "vector": [1.0, 0.0],
             "metadata": {"source": "test"},
         }]
+        # httpx reads SSL_CERT_DIR only when SSL_CERT_FILE is unset, so one case sets the directory alone.
+        ambient_dir = {"SSL_CERT_DIR": str(self.other_ca_dir)}
+        ambient = ambient_dir | {"SSL_CERT_FILE": str(self.other_ca_cert)}
         for name in ("qdrant", "qdrant_multitenancy"):
             rejected = (
-                ("plaintext", None, self.ca_cert, self.other_ca_cert),
-                ("other-ca", self.other_ca_leaf, self.ca_cert, self.other_ca_cert),
-                ("wrong-ip", self.wrong_ip_leaf, self.wrong_ip_ca, self.other_ca_cert),
-                ("dns-only", self.dns_only_leaf, self.dns_only_ca, self.other_ca_cert),
-                ("expired", self.expired, self.expired[0], self.other_ca_cert),
+                ("plaintext", None, self.ca_cert, ambient),
+                ("other-ca", self.other_ca_leaf, self.ca_cert, ambient),
+                ("other-ca-directory", self.other_ca_leaf, self.ca_cert, ambient_dir),
+                ("wrong-ip", self.wrong_ip_leaf, self.wrong_ip_ca, ambient),
+                ("dns-only", self.dns_only_leaf, self.dns_only_ca, ambient),
+                ("expired", self.expired, self.expired[0], ambient),
             )
-            for label, peer, ca_file, ambient_ca in rejected:
+            for label, peer, ca_file, ambient_trust in rejected:
                 with (
                     self.subTest(client=name, case=label),
                     qdrant_listener(server_context(peer) if peer else None) as server,
                     mock.patch.dict(
                         os.environ,
-                        self.environment() | {
-                            "QDRANT_CA_CERT": str(ca_file),
-                            "SSL_CERT_FILE": str(ambient_ca),
-                            "SSL_CERT_DIR": str(self.root),
-                        },
+                        self.environment() | ambient_trust | {"QDRANT_CA_CERT": str(ca_file)},
                         clear=True,
                     ),
                 ):
                     uri = f"https://127.0.0.1:{server.server_address[1]}"
                     wrapper = self.make_wrapper(name, uri)
                     try:
-                        time.sleep(0.05)
                         self.assertEqual(server.connections, 0)
                         with self.assertRaises(ResponseHandlingException):
                             wrapper.list_collections()
@@ -651,11 +663,7 @@ class QdrantClientHandshakeTests(TLSFixtures, unittest.TestCase):
                 qdrant_listener(server_context(self.ca_leaf)) as server,
                 mock.patch.dict(
                     os.environ,
-                    self.environment() | {
-                        "QDRANT_CA_CERT": str(self.ca_cert),
-                        "SSL_CERT_FILE": str(self.other_ca_cert),
-                        "SSL_CERT_DIR": str(self.root),
-                    },
+                    self.environment() | ambient | {"QDRANT_CA_CERT": str(self.ca_cert)},
                     clear=True,
                 ),
             ):

@@ -421,14 +421,11 @@ def _install_ssh_stubs() -> None:
 def load_upstream_env(backend: Path, environment: dict[str, str]) -> tuple[bool, bool]:
     """Import upstream open_webui.env under `environment`; return (OFFLINE_MODE, ENABLE_RUNTIMES)."""
 
-    stubbed = frozenset(
-        {"aiohttp", "bs4", "cryptography", "dotenv", "markdown", "open_webui"}
-    )
-    finder = _Finder(backend, stubbed, ("open_webui.env",))
+    finder = _Finder(backend, STUBBED_PACKAGES, ("open_webui.env",))
     saved = {
         name: sys.modules.pop(name)
         for name in list(sys.modules)
-        if name.partition(".")[0] in stubbed
+        if name.partition(".")[0] in STUBBED_PACKAGES
     }
     sys.meta_path.insert(0, finder)
     writes_bytecode, sys.dont_write_bytecode = sys.dont_write_bytecode, True
@@ -441,7 +438,7 @@ def load_upstream_env(backend: Path, environment: dict[str, str]) -> tuple[bool,
         sys.dont_write_bytecode = writes_bytecode
         sys.meta_path.remove(finder)
         for name in list(sys.modules):
-            if name.partition(".")[0] in stubbed:
+            if name.partition(".")[0] in STUBBED_PACKAGES:
                 del sys.modules[name]
         sys.modules.update(saved)
 

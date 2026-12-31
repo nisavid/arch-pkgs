@@ -997,10 +997,17 @@ class RefuseLocalMachinesPatchFileTests(unittest.TestCase):
             patch,
         )
         self.assertIn(SETTLED_ERROR, patch)
-        self.assertEqual(
-            sorted(re.findall(r"^diff --git a/(\S+) b/\1$", patch, re.MULTILINE)),
-            list(PATCHED_FILES),
-        )
+        # Compare whole lines, so a renamed, added, or deleted file fails too.
+        for pattern, expected in (
+            (r"^diff --git .*$", "diff --git a/{0} b/{0}"),
+            (r"^--- .*$", "--- a/{0}"),
+            (r"^\+\+\+ .*$", "+++ b/{0}"),
+        ):
+            with self.subTest(pattern=pattern):
+                self.assertEqual(
+                    sorted(re.findall(pattern, patch, re.MULTILINE)),
+                    [expected.format(path) for path in PATCHED_FILES],
+                )
 
     def test_patch_applies_after_0005_and_0015_with_the_recipes_command_and_compiles(
         self,

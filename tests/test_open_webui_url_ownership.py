@@ -281,6 +281,8 @@ def compile_definitions(path: Path, names: set[str], assignments: set[str] = fro
 
 
 UTILS_NAMES = {
+    "_url_collection_owner_prefix",
+    "get_url_collection_name",
     "_is_safe_collection_name",
     "resolve_collection_names",
     "has_access_to_collection",
@@ -304,15 +306,12 @@ ROUTER_NAMES = {
 
 
 class CompiledSource:
-    """Parsed and compiled modules from one materialized Open WebUI tree."""
+    """The Qdrant client module and the selected retrieval functions from one Open WebUI tree."""
 
     def __init__(self, source: Path, vector_utils):
         self.source = source
         self.qdrant_mod = load_qdrant_multitenancy(source / QDRANT, vector_utils)
-        utils_names = set(UTILS_NAMES)
-        if "def get_url_collection_name" in (source / UTILS).read_text(encoding="utf-8"):
-            utils_names |= {"_url_collection_owner_prefix", "get_url_collection_name"}
-        self.utils_code = compile_definitions(source / UTILS, utils_names, assignments={"_SAFE_COLLECTION_NAME_RE"})
+        self.utils_code = compile_definitions(source / UTILS, UTILS_NAMES, assignments={"_SAFE_COLLECTION_NAME_RE"})
         self.router_code = compile_definitions(source / ROUTER, ROUTER_NAMES)
 
 
@@ -561,7 +560,7 @@ class Runtime:
         )
 
 
-def materialize_tree(apply_0012: bool = True):
+def materialize_tree():
     temp, source = materialize_exact_open_webui_source("0.14.3")
     try:
         if hashlib.sha256(QDRANT_FIXTURE.read_bytes()).hexdigest() != QDRANT_SHA256:
@@ -573,13 +572,12 @@ def materialize_tree(apply_0012: bool = True):
         for patch_name, targets in PRECEDING_PATCHES:
             args = ["git", "apply", *(f"--include={t}" for t in targets), str(PACKAGE / patch_name)]
             subprocess.run(args, cwd=source, check=True, capture_output=True)
-        if apply_0012:
-            subprocess.run(
-                ["patch", "--batch", "--fuzz=0", "-Np1", "-i", str(PATCH)],
-                cwd=source,
-                check=True,
-                capture_output=True,
-            )
+        subprocess.run(
+            ["patch", "--batch", "--fuzz=0", "-Np1", "-i", str(PATCH)],
+            cwd=source,
+            check=True,
+            capture_output=True,
+        )
     except BaseException:
         temp.cleanup()
         raise
@@ -590,7 +588,7 @@ class URLCollectionOwnershipTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         cls.vector_utils = load_vector_utils()
-        cls.temp, cls.source = materialize_tree(apply_0012=True)
+        cls.temp, cls.source = materialize_tree()
         # Compile the complete patched modules, not only the extracted functions.
         for relative in (ROUTER, UTILS, QDRANT):
             compile((cls.source / relative).read_text(encoding="utf-8"), relative, "exec")
@@ -603,7 +601,7 @@ class URLCollectionOwnershipTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.rt = Runtime(self.compiled)
 
-    def test_pristine_fixtures_match_pinned_0_14_3_sdist(self):
+    def test_fixtures_match_recorded_digests_and_recipe_names_the_sdist_hash(self):
         self.assertEqual(hashlib.sha256(QDRANT_FIXTURE.read_bytes()).hexdigest(), QDRANT_SHA256)
         self.assertEqual(hashlib.sha256(VECTOR_UTILS_FIXTURE.read_bytes()).hexdigest(), VECTOR_UTILS_SHA256)
         self.assertIn(SDIST_SHA256, (PACKAGE / "PKGBUILD").read_text(encoding="utf-8"))
@@ -880,7 +878,7 @@ class URLCollectionOwnershipTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rt.calls, [])
 
         # Admin gets an isolated owner-bound collection when submitting the same URL,
-        # and retains explicit read, inspection, and overwrite permissions on user collections.
+        # and can still list, inspect, and overwrite user collections.
         owner_name = (await rt.ingest(rt.owner, content="owner-doc"))["collection_name"]
         admin_name = (await rt.ingest(rt.admin, content="admin-doc"))["collection_name"]
         self.assertNotEqual(owner_name, admin_name)
@@ -896,6 +894,17 @@ class URLCollectionOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
         await rt.ingest(rt.admin, name=owner_name, content="admin-replacement")
         self.assertEqual([p.payload["text"] for p in rt.tenant_points(owner_name)], ["admin-replacement"])
+
+    def test_router_imports_the_collection_name_helper(self):
+        # The runtime above shares one namespace, so it cannot notice a missing import.
+        tree = ast.parse((self.source / ROUTER).read_text(encoding="utf-8"))
+        imported = {
+            alias.asname or alias.name
+            for node in tree.body
+            if isinstance(node, ast.ImportFrom) and node.module == "open_webui.retrieval.utils"
+            for alias in node.names
+        }
+        self.assertIn("get_url_collection_name", imported)
 
     def test_web_and_youtube_routes_share_process_web_handler(self):
         tree = ast.parse((self.source / ROUTER).read_text(encoding="utf-8"))

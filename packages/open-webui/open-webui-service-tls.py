@@ -51,7 +51,7 @@ def qdrant_client_options(uri, *, prefer_grpc=False):
         raise ServiceTLSConfigurationError("QDRANT_PREFER_GRPC is unsupported by the packaged TLS boundary")
     parsed = _url(uri, "https", "QDRANT_URI")
     if parsed.username is not None or parsed.password is not None or parsed.query or parsed.path not in ("", "/"):
-        raise ServiceTLSConfigurationError("QDRANT_URI must not contain credentials, a path, or query parameters")
+        raise ServiceTLSConfigurationError("QDRANT_URI must not contain credentials, a non-root path, or query parameters")
     _, context = _ca_path("QDRANT_CA_CERT")
     return {
         "url": uri,

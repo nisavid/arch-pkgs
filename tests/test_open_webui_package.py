@@ -232,6 +232,8 @@ def packaged_launcher(app: str):
         environment = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(state),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
             "PYTHONPATH": str(system),
             "PYTHONDONTWRITEBYTECODE": "1",
             "CREDENTIALS_DIRECTORY": str(credentials),
@@ -1483,7 +1485,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             self.assertNotIn(setting, packaged)
             # systemd reads a double-quoted EnvironmentFile value across lines.
             prefix = example[setting]
-            # Open WebUI 0.11.4 joins a text prefix as f"{prefix}{text}".
+            # Open WebUI 0.14.3 joins a text prefix as f"{prefix}{text}".
             text = "household canary"
             self.assertTrue(
                 provider.format_zembed_input(text, input_type).startswith(f"{prefix}{text}"),

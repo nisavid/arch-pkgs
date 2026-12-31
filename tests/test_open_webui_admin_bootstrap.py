@@ -1015,6 +1015,11 @@ class AdminBootstrapSourceTests(unittest.TestCase):
                             )
                         )
                     self.assertEqual(error.exception.status_code, 500)
+                    self.assertEqual(error.exception.detail, "create-user-error")
+                    self.assertIn(
+                        ("get_super_admin_user", self.runtime.session),
+                        self.runtime.users.calls,
+                    )
                     self.runtime.groups.assert_not_awaited()
                     self.runtime.publish.assert_not_awaited()
                     self.runtime.create_signin_response.assert_not_awaited()

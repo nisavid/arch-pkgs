@@ -9,6 +9,7 @@ import ast
 import asyncio
 import contextlib
 import datetime
+import faulthandler
 import hashlib
 import importlib
 import importlib.metadata
@@ -46,6 +47,8 @@ HTML_FILE_PATCH = PACKAGE_DIR / "0016-sandbox-html-files.patch"
 SHARED_REPLIES_PATCH = PACKAGE_DIR / "0017-turn-off-shared-replies.patch"
 SHARED_REPLIES_ARCHIVE = FIXTURE_ROOT / "open-webui-0.14.3-pristine-shared-replies.tar.gz"
 SHARED_REPLIES_SHA256 = "ba56bfc0d730f0ea4eaa4b192da005fd0e3562ada2b697b6c198dba9e3ca5b7f"
+# Seconds for one test. Generous, so that a busy machine does not end a sound run.
+TEST_TIME_LIMIT = 300
 
 # Every third-party library absent from CI's consistency job is always stubbed,
 # never only when missing locally, so local runs match CI.
@@ -204,14 +207,11 @@ def _fold_cookie_headers(cookies: dict[str, str], *header_mappings) -> dict[str,
     return merged
 
 
-async def _close_stand_in_tunnels(sockets, tunnels, *, timeout: float = 5) -> None:
+async def _close_stand_in_tunnels(sockets, tunnels) -> None:
     for ws in sockets:
         ws.close_from_machine()
-    tasks = [item.task if hasattr(item, "task") else item for item in tunnels]
-    tasks = [task for task in tasks if task is not None]
-    if not tasks:
-        return
-    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout)
+    tasks = [tunnel.task for tunnel in tunnels]
+    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 5)
 
 
 class _StandInTunnelWS:
@@ -283,7 +283,6 @@ class _StandInTunnelWS:
         *,
         body=None,
         query: str = "",
-        headers: list[tuple[str, str]] | None = None,
     ) -> tuple[int, dict[str, str], object]:
         stream = f"st-{uuid.uuid4().hex[:8]}"
         done = self._done_events[stream] = asyncio.Event()
@@ -291,7 +290,6 @@ class _StandInTunnelWS:
         req_headers = [["host", "127.0.0.1"]]
         if body is not None:
             req_headers += [["content-type", "application/json"], ["content-length", str(len(raw))]]
-        req_headers.extend([k, v] for k, v in headers or ())
         await self._incoming.put(
             SimpleNamespace(
                 type=self._ws_msg_type.BINARY,
@@ -497,7 +495,6 @@ class _FakeTetherDeviceWS:
                 "path": header["path"],
                 "seq": 0,
                 "auth_messages": [],
-                "cancelled": False,
             }
             self._send_relay_frame(stream_id, "ws-ready")
         elif kind == "data":
@@ -534,9 +531,6 @@ class _FakeTetherDeviceWS:
                     slot["error"] = tun_header.get("message")
                     if ev := self._response_done.get(req_stream):
                         ev.set()
-        elif kind == "cancel":
-            if info := self.relay_streams.get(stream_id):
-                info["cancelled"] = True
 
     def _send_relay_frame(self, stream_id: str, frame_type: str, data: bytes = b"", **fields) -> None:
         info = self.relay_streams[stream_id]
@@ -929,10 +923,8 @@ class PersistentAccessOpenWebUI:
             start(user_id, self.proof(user_id), name=name, browser=False, renewable=True)
         )
 
-    def asgi(self, method: str, path: str, *, body=None, headers=None, query: bytes = b""):
-        return self.run(
-            local_rt.asgi_request(self.app, method, path, body=body, query_string=query, headers=headers)
-        )
+    def asgi(self, method: str, path: str, *, body=None, headers=None):
+        return self.run(local_rt.asgi_request(self.app, method, path, body=body, headers=headers))
 
 
 def _machine_entry(
@@ -971,6 +963,12 @@ class PersistentAccessTests(unittest.TestCase):
     def setUpClass(cls):
         cls._source_temp, cls.source_root = _materialize_full_0_14_3_tree()
         cls.addClassCleanup(cls._source_temp.cleanup)
+
+    def setUp(self):
+        # A wait that also swallows cancellation outlasts asyncio.wait_for. This prints
+        # every stack, with the test's name, and ends the process.
+        faulthandler.dump_traceback_later(TEST_TIME_LIMIT, exit=True, file=sys.__stderr__)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
 
     def start_service(self, *, database: Path | None = None, epoch: int = 0) -> PersistentAccessOpenWebUI:
         service = PersistentAccessOpenWebUI(source_root=self.source_root, database=database, epoch=epoch)
@@ -1129,7 +1127,6 @@ class PersistentAccessTests(unittest.TestCase):
             tun = await tunnel_mod.get_tunnel(req, user, {"machine_id": "conn-1"})
             ws = service.stand_in.sockets[-1]
             self.assertEqual((await ws.request_open_webui("POST", "/api/v1/mcp", body=_mcp_tools_list_body()))[0], 200)
-
 
             # Machine closing the WebSocket ends the tunnel and clears tunnel.tunnels.
             await _close_stand_in_tunnels([ws], [tun])
@@ -1359,7 +1356,6 @@ class PersistentAccessTests(unittest.TestCase):
                     )
                     self.assertEqual(status, 200)
 
-
                 # 4. Admin turns Tether off (ENABLE_TETHER=False): ends even an admin's Tether connections
                 #    and both kinds of tunnels on watch() tick, and blocks reconnects.
                 status, admin_cfg = await local_rt.asgi_request(
@@ -1482,9 +1478,11 @@ class PersistentAccessTests(unittest.TestCase):
 
             # 1a. Timer run through utils/tools.py:get_machine_tools opens the tunnel with request.state.token is None.
             observed_timer_tokens = []
+            observed_timer_cookies = []
 
             async def _timer_tools_handler(request, form_data, user):
                 observed_timer_tokens.append(request.state.token)
+                observed_timer_cookies.append(dict(request.cookies))
                 with (
                     mock.patch.object(tools_mod, "get_machines", mock.AsyncMock(return_value=cached_machine)),
                     mock.patch.object(tools_mod, "get_machine_cwd", mock.AsyncMock(return_value="/workspace")),
@@ -1501,6 +1499,7 @@ class PersistentAccessTests(unittest.TestCase):
             tid1, claim1 = await _make_running_timer("fixture-model")
             await timers_mod.execute_due_timer(service.app, tid1, claim1)
             self.assertEqual(observed_timer_tokens, [None])
+            self.assertEqual(observed_timer_cookies, [{}])
             self.assertEqual(len(tunnel_mod.tunnels), 1)
             ws1 = service.stand_in.sockets[-1]
             self.assertEqual((await ws1.request_open_webui("POST", "/api/v1/mcp", body=_mcp_tools_list_body()))[0], 200)
@@ -1677,6 +1676,7 @@ class PersistentAccessTests(unittest.TestCase):
                     "server": self.server_name,
                     "url": url,
                     "headers": dict(headers or {}),
+                    "auth": auth,
                     "kwargs": dict(kwargs),
                 })
 
@@ -1687,6 +1687,32 @@ class PersistentAccessTests(unittest.TestCase):
                 return None
 
         async def _scenario():
+            def _assert_absent_outside(
+                call: dict,
+                value: str,
+                *,
+                allow_authorization: bool = False,
+                allow_cookies: bool = False,
+                allow_first_auth_token: bool = False,
+            ) -> None:
+                self.assertNotIn(value, call["url"])
+                for header_name, header_value in call["headers"].items():
+                    self.assertNotIn(value, str(header_name))
+                    if allow_authorization and header_name == "Authorization":
+                        continue
+                    self.assertNotIn(value, str(header_value))
+                if not allow_cookies:
+                    self.assertNotIn(value, json.dumps(call["cookies"], default=str))
+                if "json" in call and call["json"] is not None:
+                    self.assertNotIn(value, json.dumps(call["json"], default=str))
+                if "ws" in call:
+                    for idx, message in enumerate(call["ws"].auth_messages):
+                        if idx == 0 and allow_first_auth_token and isinstance(message, dict):
+                            other_fields = {k: v for k, v in message.items() if k != "token"}
+                            self.assertNotIn(value, json.dumps(other_fields, default=str))
+                        else:
+                            self.assertNotIn(value, json.dumps(message, default=str))
+
             # Build requests matching each of the five call types:
             # 1. Browser request: run through real AppHTTPMiddleware via proxy_machine and capture Request.
             browser_req_holder = []
@@ -1699,6 +1725,8 @@ class PersistentAccessTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(service.stand_in.http_calls[-1]["headers"].get("Authorization"), f"Bearer {browser_jwt}")
                 self.assertEqual(service.stand_in.http_calls[-1]["cookies"], {})
+                _assert_absent_outside(service.stand_in.http_calls[-1], browser_jwt, allow_authorization=True)
+                _assert_absent_outside(service.stand_in.http_calls[-1], "browser-sess")
 
                 service.stand_in.http_calls.clear()
                 status, _ = await local_rt.asgi_request(service.app, "GET", "/api/v1/machines/m-cookies/ping", headers=headers)
@@ -1708,6 +1736,8 @@ class PersistentAccessTests(unittest.TestCase):
                     service.stand_in.http_calls[-1]["cookies"],
                     {"token": browser_jwt, "owui-session": "browser-sess"},
                 )
+                for value in (browser_jwt, "browser-sess"):
+                    _assert_absent_outside(service.stand_in.http_calls[-1], value, allow_cookies=True)
 
                 # Plain machine never gets a user token or browser cookies.
                 service.stand_in.http_calls.clear()
@@ -1715,6 +1745,8 @@ class PersistentAccessTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(service.stand_in.http_calls[-1]["headers"].get("Authorization"), "Bearer static-machine-key")
                 self.assertEqual(service.stand_in.http_calls[-1]["cookies"], {})
+                for value in (browser_jwt, "browser-sess"):
+                    _assert_absent_outside(service.stand_in.http_calls[-1], value)
 
                 # Also construct a Starlette Request processed by AppHTTPMiddleware._set_token for tool-server checks.
                 req = fastapi.Request({
@@ -1768,32 +1800,6 @@ class PersistentAccessTests(unittest.TestCase):
             timer_req.state.token = None
             timer_req.state.enable_api_keys = False
 
-            def _assert_absent_outside(
-                call: dict,
-                value: str,
-                *,
-                allow_authorization: bool = False,
-                allow_cookies: bool = False,
-                allow_first_auth_token: bool = False,
-            ) -> None:
-                self.assertNotIn(value, call["url"])
-                for header_name, header_value in call["headers"].items():
-                    self.assertNotIn(value, str(header_name))
-                    if allow_authorization and header_name == "Authorization":
-                        continue
-                    self.assertNotIn(value, str(header_value))
-                if not allow_cookies:
-                    self.assertNotIn(value, json.dumps(call["cookies"], default=str))
-                if "json" in call and call["json"] is not None:
-                    self.assertNotIn(value, json.dumps(call["json"], default=str))
-                if "ws" in call:
-                    for idx, message in enumerate(call["ws"].auth_messages):
-                        if idx == 0 and allow_first_auth_token and isinstance(message, dict):
-                            other_fields = {k: v for k, v in message.items() if k != "token"}
-                            self.assertNotIn(value, json.dumps(other_fields, default=str))
-                        else:
-                            self.assertNotIn(value, json.dumps(message, default=str))
-
             with (
                 mock.patch.object(tools_mod, "MCPClient", _RecordingMCPClient),
                 mock.patch.object(tools_mod, "get_tool_servers", mock.AsyncMock(return_value=cached_openapi)),
@@ -1814,26 +1820,36 @@ class PersistentAccessTests(unittest.TestCase):
                         await oa_sess["ping"]["callable"]()
                         self.assertEqual(service.stand_in.http_calls[-1]["headers"].get("Authorization"), f"Bearer {expected_token}")
                         self.assertEqual(service.stand_in.http_calls[-1]["cookies"], {})
+                        _assert_absent_outside(service.stand_in.http_calls[-1], expected_token, allow_authorization=True)
+                        _assert_absent_outside(service.stand_in.http_calls[-1], "browser-sess")
 
                         service.stand_in.http_calls.clear()
                         oa_cook = await tools_mod.get_tools(req_obj, ["server:oa-cookies"], user, {"__metadata__": {}})
                         await oa_cook["ping"]["callable"]()
                         self.assertNotIn("Authorization", service.stand_in.http_calls[-1]["headers"])
                         self.assertEqual(service.stand_in.http_calls[-1]["cookies"], expected_cookies)
+                        for value in (expected_token, "browser-sess"):
+                            _assert_absent_outside(
+                                service.stand_in.http_calls[-1], value, allow_cookies=bool(expected_cookies)
+                            )
 
                         # MCP session & cookies (connect_mcp_server forwards Authorization, discards cookies)
                         mcp_connect_calls.clear()
                         client, _ = await tools_mod.connect_mcp_server(req_obj, "mcp-session", user, {})
                         await client.disconnect()
                         self.assertEqual(len(mcp_connect_calls), 1)
+                        self.assertEqual(mcp_connect_calls[-1]["url"], "https://mcp-session.example.invalid/mcp")
                         self.assertEqual(mcp_connect_calls[-1]["headers"], {"Authorization": f"Bearer {expected_token}"})
+                        self.assertIsNone(mcp_connect_calls[-1]["auth"])
                         self.assertEqual(mcp_connect_calls[-1]["kwargs"], {})
 
                         mcp_connect_calls.clear()
                         client, _ = await tools_mod.connect_mcp_server(req_obj, "mcp-cookies", user, {})
                         await client.disconnect()
                         self.assertEqual(len(mcp_connect_calls), 1)
+                        self.assertEqual(mcp_connect_calls[-1]["url"], "https://mcp-cookies.example.invalid/mcp")
                         self.assertEqual(mcp_connect_calls[-1]["headers"], {})
+                        self.assertIsNone(mcp_connect_calls[-1]["auth"])
                         self.assertEqual(mcp_connect_calls[-1]["kwargs"], {})
 
                         # Machine tools (m-session, m-cookies, m-plain)
@@ -1935,10 +1951,13 @@ class PersistentAccessTests(unittest.TestCase):
                     await tools_mod.connect_mcp_server(timer_req, "mcp-session", user, {})
                 self.assertEqual(mcp_connect_calls, [])
 
+                service.stand_in.http_calls.clear()
+                service.stand_in.ws_calls.clear()
                 with self.assertRaises(AttributeError):
                     await tools_mod.get_machine_tools(timer_req, "m-session", user, {"__metadata__": {}})
+                self.assertEqual(service.stand_in.http_calls, [])
+                self.assertEqual(service.stand_in.ws_calls, [])
 
-                service.stand_in.ws_calls.clear()
                 self.assertIsNone(await tunnel_mod.get_tunnel(timer_req, user, {"machine_id": "m-session"}))
                 self.assertEqual(service.stand_in.ws_calls, [])
 
@@ -1946,6 +1965,12 @@ class PersistentAccessTests(unittest.TestCase):
                 oa_cook_timer = await tools_mod.get_tools(timer_req, ["server:oa-cookies"], user, {"__metadata__": {}})
                 await oa_cook_timer["ping"]["callable"]()
                 self.assertEqual(service.stand_in.http_calls[-1]["cookies"], {})
+
+                service.stand_in.ws_calls.clear()
+                tun_timer = await tunnel_mod.get_tunnel(timer_req, user, {"machine_id": "m-cookies"})
+                self.assertIsNotNone(tun_timer)
+                self.assertEqual(service.stand_in.ws_calls[-1]["cookies"], {})
+                await _close_stand_in_tunnels([service.stand_in.ws_calls[-1]["ws"]], [tun_timer])
 
                 # Case 5: Connected computer through its tunnel on /api/v1/mcp
                 tun_plain = await tunnel_mod.get_tunnel(
@@ -1998,6 +2023,8 @@ class PersistentAccessTests(unittest.TestCase):
                     self.assertFalse(payload["result"]["isError"])
                     self.assertEqual(service.stand_in.http_calls[-1]["cookies"], {})
                     self.assertNotIn("Authorization", service.stand_in.http_calls[-1]["headers"])
+                    for value in (browser_jwt, subagent_jwt, automation_jwt, "browser-sess"):
+                        _assert_absent_outside(service.stand_in.http_calls[-1], value)
                 finally:
                     mcp_router.turns.pop("turn-sess", None)
                     mcp_router.turns.pop("turn-cook", None)
