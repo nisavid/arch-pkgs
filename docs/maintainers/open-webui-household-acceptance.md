@@ -665,7 +665,7 @@ derived unit, and `systemctl --user show`, and writes one row per item with
 its packaged value, its acceptance value, and the reason. The table covers:
 
 - the dropped items: `User`, `Group`, `SupplementaryGroups`, every
-  `ExecStartPre=` (the privileged runtime-directory steps and the
+  `ExecStartPre=` (the privileged socket-directory step and the
   household-profile read guard), `StateDirectory`, `RuntimeDirectory`, the
   `Protect*`/`Private*`/`Restrict*`/`SystemCall*` block, `ReadWritePaths`,
   and the enforcement of `IPAddressDeny`/`IPAddressAllow`, recorded as not

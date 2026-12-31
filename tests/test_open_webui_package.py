@@ -1133,8 +1133,6 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         for dependency in ("transformers", "sentence-transformers", "rapidocr", "onnxruntime"):
             self.assertIn(f'-    "{dependency}', provider_patch)
         self.assertIn("--uds", uds_patch)
-        self.assertIn("RuntimeDirectory=open-webui", service)
-        self.assertIn("RuntimeDirectoryMode=0750", service)
         self.assertIn("serve --uds /run/open-webui/open-webui.sock", service)
         self.assertNotIn("--host", service)
         self.assertNotIn("--port", service)
@@ -1341,6 +1339,37 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             if key.endswith(("_KEY", "_KEYS", "_SECRET", "_TOKEN", "_PASSWORD")):
                 self.assertEqual(value, "", key)
 
+    def test_proxy_group_can_reach_the_socket_directory(self):
+        settings = {}
+        for line in read(OPEN_WEBUI / "open-webui.service").splitlines():
+            if "=" in line and not line.lstrip().startswith(("#", ";")):
+                key, _, value = line.partition("=")
+                settings.setdefault(key.strip(), []).append(value.strip())
+        rules = [
+            line.split()
+            for line in read(OPEN_WEBUI / "open-webui.tmpfiles").splitlines()
+            if line and not line.startswith("#")
+        ]
+
+        # The setgid bit gives the socket the directory's group.
+        self.assertEqual(
+            [rule for rule in rules if rule[1].startswith("/run")],
+            [["d", "/run/open-webui", "2750", "open-webui", "open-webui-proxy", "-"]],
+        )
+        # With RuntimeDirectory=, systemd resets the directory's group and mode
+        # for every command, after any step that changes them.
+        self.assertEqual([key for key in settings if key.startswith("RuntimeDirectory")], [])
+        # The service's main group keeps the proxy group out of its data.
+        self.assertEqual(settings["User"], ["open-webui"])
+        self.assertEqual(settings["Group"], ["open-webui"])
+        self.assertEqual(settings["ProtectSystem"], ["strict"])
+        # Without "-", a missing directory stops the unit before the step that
+        # creates it.
+        self.assertEqual(
+            settings["ReadWritePaths"], ["/var/lib/open-webui -/run/open-webui"]
+        )
+        self.assertNotIn("ExecStartPost", settings)
+
     def test_service_reads_the_optional_household_profile_last(self):
         service = read(OPEN_WEBUI / "open-webui.service")
         recipe = read(OPEN_WEBUI / "PKGBUILD")
@@ -1368,13 +1397,13 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
         service = read(OPEN_WEBUI / "open-webui.service")
 
         # The guard runs first and as the service user (no "+" prefix), before
-        # the privileged runtime-directory steps.
+        # the privileged socket-directory step.
         self.assertEqual(
             re.findall(r"(?m)^ExecStartPre=.*$", service),
             [
                 HOUSEHOLD_PROFILE_GUARD,
-                "ExecStartPre=+/usr/bin/chgrp open-webui-proxy /run/open-webui",
-                "ExecStartPre=+/usr/bin/chmod 2750 /run/open-webui",
+                "ExecStartPre=+/usr/bin/systemd-tmpfiles --create"
+                " --prefix=/run/open-webui open-webui.conf",
             ],
         )
         # systemd would expand "$" and "%" in an Exec line.

@@ -11,8 +11,6 @@ Group=open-webui
 SupplementaryGroups=open-webui-proxy
 StateDirectory=open-webui
 StateDirectoryMode=0750
-RuntimeDirectory=open-webui
-RuntimeDirectoryMode=0750
 WorkingDirectory=/var/lib/open-webui
 Environment=HOME=/var/lib/open-webui
 EnvironmentFile=/etc/open-webui/open-webui.env
@@ -29,8 +27,11 @@ LoadCredential=session-epoch:/var/lib/open-webui-session-epoch/current
 # service user before anything else and fails the start unless the profile is
 # absent or a regular file that user can read, whatever systemd itself read.
 ExecStartPre=/bin/sh -c 'if [ -e /etc/open-webui/household.env ] || [ -L /etc/open-webui/household.env ]; then [ -f /etc/open-webui/household.env ] && [ -r /etc/open-webui/household.env ] || { echo "open-webui: /etc/open-webui/household.env exists but is not a file this service can read" >&2; exit 1; }; fi'
-ExecStartPre=+/usr/bin/chgrp open-webui-proxy /run/open-webui
-ExecStartPre=+/usr/bin/chmod 2750 /run/open-webui
+# tmpfiles.d/open-webui.conf gives the socket's directory its owner, group and
+# mode, so that open-webui-proxy members can reach the socket. Do not manage it
+# with RuntimeDirectory=: systemd would reset its group and mode for every
+# command. This step creates it again if it is missing.
+ExecStartPre=+/usr/bin/systemd-tmpfiles --create --prefix=/run/open-webui open-webui.conf
 ExecStart=/usr/bin/open-webui serve --uds /run/open-webui/open-webui.sock
 Restart=on-failure
 RestartSec=5s
@@ -48,7 +49,8 @@ SystemCallArchitectures=native
 IPAddressDeny=any
 IPAddressAllow=localhost 100.64.0.0/10 fd7a:115c:a1e0::/48
 UMask=0007
-ReadWritePaths=/var/lib/open-webui
+# "-": the directory may not exist before the step above creates it.
+ReadWritePaths=/var/lib/open-webui -/run/open-webui
 
 [Install]
 WantedBy=multi-user.target

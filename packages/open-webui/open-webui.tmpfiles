@@ -11,3 +11,6 @@ L /var/lib/open-webui/cache/tiktoken/9b5ad71b2ce5302211f9c61530b329a4922fc6a4 - 
 d /var/lib/open-webui/cache/whisper 0750 open-webui open-webui -
 d /var/lib/open-webui/cache/whisper/models 0750 open-webui open-webui -
 d /var/lib/open-webui-session-epoch 0700 root root -
+# The socket's directory: the service writes here, and open-webui-proxy
+# members can reach the socket.
+d /run/open-webui 2750 open-webui open-webui-proxy -
