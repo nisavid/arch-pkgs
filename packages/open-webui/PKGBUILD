@@ -2,7 +2,7 @@
 
 pkgname=open-webui
 pkgver=0.14.3
-pkgrel=1
+pkgrel=2
 pkgdesc="Self-hosted AI web interface for Ollama and OpenAI-compatible APIs"
 arch=('x86_64')
 url="https://github.com/open-webui/open-webui"
@@ -197,6 +197,10 @@ prepare() {
   patch --fuzz=0 -Np1 -i "${srcdir}/0009-authenticate-service-peers.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0011-require-admin-bootstrap.patch"
   patch --fuzz=0 -Np1 -i "${srcdir}/0012-bind-url-collections-to-owner.patch"
+
+  # Upstream's setting puts the parent of the working directory on sys.path.
+  grep -qxF 'prepend_sys_path = ..' backend/open_webui/alembic.ini
+  sed -i 's/^prepend_sys_path = \.\.$/prepend_sys_path =/' backend/open_webui/alembic.ini
 
   local _seed="${srcdir}/open-webui-pyodide-${pkgver}"
   rm -rf "${_seed}"

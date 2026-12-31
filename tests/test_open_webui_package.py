@@ -444,7 +444,7 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
             text=True,
         ).stdout
 
-        self.assertIn("pkgrel=1", recipe)
+        self.assertIn("pkgrel=2", recipe)
         self.assertIn(
             "_npm_closure_release=open-webui-0.14.3-offline-closures-v2", recipe
         )
@@ -871,6 +871,34 @@ class OpenWebUIPackageContractTests(unittest.TestCase):
                     "package.libs/libnative.so.1.2": 0o755,
                 },
             )
+
+    def test_recipe_empties_the_migration_path_entry(self):
+        recipe = read(OPEN_WEBUI / "PKGBUILD")
+        prepare = recipe[recipe.index("\nprepare() {") : recipe.index("\nbuild() {")]
+        step = re.search(
+            r"(?m)^  grep .* backend/open_webui/alembic\.ini\n  sed .* backend/open_webui/alembic\.ini$",
+            prepare,
+        )
+        self.assertIsNotNone(step)
+        template = "[alembic]\nscript_location = migrations\n{}\nversion_path_separator = os\n"
+        for line, passes in (
+            ("prepend_sys_path = ..", True),
+            ("prepend_sys_path = .", False),
+            ("# prepend_sys_path = ..", False),
+            ("", False),
+        ):
+            with self.subTest(line=line), tempfile.TemporaryDirectory() as directory:
+                config = Path(directory) / "backend/open_webui/alembic.ini"
+                config.parent.mkdir(parents=True)
+                config.write_text(template.format(line), encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", "-euc", step.group()], cwd=directory, check=False
+                )
+                self.assertEqual(result.returncode == 0, passes)
+                self.assertEqual(
+                    read(config),
+                    template.format("prepend_sys_path =" if passes else line),
+                )
 
     def test_launcher_refuses_any_vector_store_but_qdrant(self):
         with tempfile.TemporaryDirectory() as directory:
