@@ -13,7 +13,6 @@ EXTERNALIZED_DISTRIBUTIONS = (
     "faster-whisper",
     "numpy",
     "onnxruntime",
-    "opencv-python",
     "opencv-python-headless",
     "pandas",
     "pillow",
@@ -31,7 +30,6 @@ EXTERNALIZED_DISTRIBUTIONS = (
 )
 
 FALLBACK_ROOTS = {
-    "opencv-python": {"cv2"},
     "opencv-python-headless": {"cv2"},
 }
 

@@ -1,131 +1,212 @@
-From 8b2317f26dc9101499b87473f4a827265589a9db Mon Sep 17 00:00:00 2001
+From f5599c831bfdd6c15b0c9c286035d58bf7b47960 Mon Sep 17 00:00:00 2001
 From: Ivan D Vasin <ivan@nisavid.io>
-Date: Tue, 18 Aug 2026 18:00:00 -0400
+Date: Fri, 25 Dec 2026 18:18:22 -0500
 Subject: [PATCH] Enforce a non-restored session epoch
-X-Open-WebUI-Commit: 8bd8b4fac5e059578ac0c74b3c18d11139f88b7d
-X-Open-WebUI-Sdist-SHA256: 1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0
-X-Open-WebUI-Init-SHA256: efaa6278ec425396d95e7537d454781b126bf178cdbfb8f91ab1e699ace027f1
-X-Open-WebUI-Auth-SHA256: 92f420f90be1fec49eababf9d1b9771fc94ab94a8d0fb003b4fb6148d6402559
-X-Open-WebUI-Auth-Router-SHA256: 4be0ed8e69bba85c0392fdddf006efe5592c322a4973c669120a0a0c3c2424c7
+X-Open-WebUI-Commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
+X-Open-WebUI-Sdist-SHA256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89
+X-Open-WebUI-Init-SHA256: 4e7b2b691eba7fac3953daf4a911af947b97cd6cf1f37b5987fd4cac06045a7c
+X-Open-WebUI-Auth-SHA256: 4085134721e872c2ba6879853b6425f1a292a0620ad1b58501a540cc2c7a5577
+X-Open-WebUI-Auth-Router-SHA256: 0f59d3cff4fc8cabd1577a931d466e59080a035b4f6b7cf92631a593a9251401
 
 Require the root-controlled current epoch before the service imports the app or
-binds its listener. Stamp every Open WebUI session JWT at the single minting
-seam and reject any token whose claim is missing, differently typed, lower, or
-higher at the single decoding seam. API-key authentication stays disabled so it
-cannot bypass epoch validation.
+binds its listener. Stamp the epoch into every session token, second-factor
+step, and second-factor reset ticket, and refuse any value that is missing, of
+another type, lower, or higher.
 
-Header and cookie authentication call decode_token directly. Socket.IO and the
-terminal WebSocket both call get_verified_user_by_token, which also converges on
-decode_token.
+decode_token holds the check for tokens. The second-factor steps and the reset
+ticket are checked where they are accepted. API keys stay refused, whatever the
+administrator setting.
 
-The application gets read-only credential and comparison logic only. The
-forward-only ledger writer remains outside the restored runtime.
+The application only reads the epoch. The forward-only ledger writer stays
+outside the restored runtime.
 
-The exact bound sign-out router clears cookies unconditionally. Its actor lookup
-and revocation calls reuse decode_token, so a stale epoch remains unattributed
-and causes no revocation write.
+Sign-out clears its cookies whatever the token's epoch, and a token from another
+epoch revokes nothing.
 ---
- open_webui/__init__.py            |   3 +
- open_webui/utils/auth.py          |  31 +++++-------
- open_webui/utils/session_epoch.py | 100 +++++++++++++++++++++++++++++++++++++
- 3 files changed, 116 insertions(+), 18 deletions(-)
- create mode 100644 open_webui/utils/session_epoch.py
+ open_webui/__init__.py            |   5 ++
+ open_webui/models/auths.py        |   4 +-
+ open_webui/utils/auth.py          |  15 ++++
+ open_webui/utils/mfa.py           |  10 ++-
+ open_webui/utils/session_epoch.py | 120 ++++++++++++++++++++++++++++++
+ open_webui/utils/sessions.py      |  21 +++---
+ 6 files changed, 164 insertions(+), 11 deletions(-)
 
 diff --git a/open_webui/__init__.py b/open_webui/__init__.py
+index 66af055..36d0d7b 100644
 --- a/open_webui/__init__.py
 +++ b/open_webui/__init__.py
-@@ -37,3 +37,6 @@ def serve(
-+    from open_webui.utils.session_epoch import read_current_session_epoch
+@@ -40,6 +40,11 @@ def serve(
+     port: Annotated[int | None, typer.Option('--port')] = None,
+     uds: Annotated[Path | None, typer.Option('--uds')] = None,
+ ):
++    # Read first, so a start without a valid session epoch ends before the key file is touched.
++    from open_webui.utils.session_epoch import current_session_epoch
 +
-+    read_current_session_epoch()
-     os.environ['FROM_INIT_PY'] = 'true'
-     if os.getenv('WEBUI_SECRET_KEY') is None:
-         typer.echo('Loading WEBUI_SECRET_KEY from file, not provided as an environment variable.')
++    current_session_epoch()
++
+     if uds is not None and (host is not None or port is not None):
+         raise typer.BadParameter('--uds is mutually exclusive with --host and --port')
+ 
+diff --git a/open_webui/models/auths.py b/open_webui/models/auths.py
+index 08970ca..2c9943a 100644
+--- a/open_webui/models/auths.py
++++ b/open_webui/models/auths.py
+@@ -5,7 +5,7 @@ from __future__ import annotations
+ import datetime as dt
+ import logging
+ import uuid
+-from typing import Literal
++from typing import Any, Literal
+ 
+ from open_webui.internal.db import Base, get_async_db, get_async_db_context
+ from open_webui.models.auth_sessions import AuthSession, AuthSessionModel
+@@ -44,6 +44,7 @@ class MfaLimit(BaseModel):
+ class MfaResetTicket(BaseModel):
+     token_hash: str
+     expires_at: int
++    owui_session_epoch: Any = None  # the session epoch the ticket was issued at
+ 
+ 
+ class MfaChallenge(BaseModel):
+@@ -57,6 +58,7 @@ class MfaChallenge(BaseModel):
+     secret: str | None = None
+     oauth_session_id: str | None = None
+     provider: str | None = None
++    owui_session_epoch: Any = None  # the session epoch the step was issued at
+ 
+ 
+ class MfaData(BaseModel):
 diff --git a/open_webui/utils/auth.py b/open_webui/utils/auth.py
+index 5061623..0aa9c31 100644
 --- a/open_webui/utils/auth.py
 +++ b/open_webui/utils/auth.py
-@@ -43,6 +43,11 @@ from open_webui.models.users import Users
+@@ -40,6 +40,12 @@ from open_webui.models.config import Config
+ from open_webui.models.users import UserModel, Users
  from open_webui.utils.access_control import has_permission
  from open_webui.utils.json_codec import JSONCodec
- from open_webui.utils.misc import parse_duration
 +from open_webui.utils.session_epoch import (
-+    read_current_session_epoch,
-+    token_epoch_is_current,
++    SESSION_EPOCH_CLAIM,
++    current_session_epoch,
++    session_epoch_is_current,
 +    with_current_session_epoch,
 +)
- from pytz import UTC
- from redis.exceptions import RedisError
- 
-@@ -51,6 +56,7 @@ log = logging.getLogger(__name__)
+ from pydantic import ValidationError
+ from redis.exceptions import RedisClusterException, RedisError
+ from sqlalchemy.exc import SQLAlchemyError
+@@ -49,6 +55,8 @@ log = logging.getLogger(__name__)
  SESSION_SECRET = WEBUI_SECRET_KEY
  ALGORITHM = 'HS256'
  PASSWORD_BCRYPT_MAX_BYTES = 72
-+CURRENT_SESSION_EPOCH = read_current_session_epoch()
++# Read at import, so the app does not load without a valid session epoch.
++CURRENT_SESSION_EPOCH = current_session_epoch()
  
- ##############
  # Auth Utils
-@@ -230,7 +236,7 @@ async def verify_password(plain_password: str, hashed_password: str) -> bool:
- # and may the claims therein honor the creator long after
- # the session has closed.
- def create_token(data: dict, expires_delta: Union[timedelta, None] = None) -> str:
--    payload = data.copy()
-+    payload = with_current_session_epoch(data, CURRENT_SESSION_EPOCH)
  
-     if expires_delta:
-         expire = datetime.now(UTC) + expires_delta
-@@ -246,6 +252,8 @@ def create_token(data: dict, expires_delta: Union[timedelta, None] = None) -> st
+@@ -234,6 +242,8 @@ def create_token(data: dict, expires_delta: Union[timedelta, None] = None) -> st
+     jti = str(uuid.uuid4())
+     payload.update({'jti': jti, 'iat': datetime.now(UTC)})
+ 
++    # Stamped last: every token carries this process's epoch, whatever the data held.
++    payload = with_current_session_epoch(payload)
+     encoded_jwt = jwt.encode(payload, SESSION_SECRET, algorithm=ALGORITHM)
+     return encoded_jwt
+ 
+@@ -241,6 +251,8 @@ def create_token(data: dict, expires_delta: Union[timedelta, None] = None) -> st
  def decode_token(token: str) -> dict | None:
      try:
          decoded = jwt.decode(token, SESSION_SECRET, algorithms=[ALGORITHM])
-+        if not token_epoch_is_current(decoded, CURRENT_SESSION_EPOCH):
++        if not session_epoch_is_current(decoded.get(SESSION_EPOCH_CLAIM)):
 +            return None
          return decoded
      except Exception:
          return None
-@@ -417,23 +425,10 @@ async def get_current_user(
+@@ -561,6 +573,9 @@ def check_api_key_endpoint(request, config_values):
  
-     # auth by api key
-     if token.startswith('sk-'):
--        user = await get_current_user_by_api_key(request, token)
--
--        # Add user info to current span
--        if ENABLE_OTEL:
--            from opentelemetry import trace
--
--            current_span = trace.get_current_span()
--            if current_span:
--                current_span.set_attribute('client.user.id', user.id)
--                current_span.set_attribute('client.user.email', user.email)
--                current_span.set_attribute('client.user.role', user.role)
--                current_span.set_attribute('client.auth.type', 'api_key')
--
--        # Scope-backed, so outer middleware (audit) can reuse the resolved user
--        request.state.user = user
--        request.state.auth_type = 'api_key'
--        return user
-+        raise HTTPException(
-+            status_code=status.HTTP_403_FORBIDDEN,
-+            detail=ERROR_MESSAGES.API_KEY_NOT_ALLOWED,
-+        )
  
-     # auth by jwt token
-     try:
+ async def get_current_user_by_api_key(request, api_key: str):
++    # The package accepts no API key. The refusal comes before any lookup.
++    raise HTTPException(status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.API_KEY_NOT_ALLOWED)
++
+     # Each function call manages its own short-lived session internally
+     user = await Users.get_user_by_api_key(api_key)
+ 
+diff --git a/open_webui/utils/mfa.py b/open_webui/utils/mfa.py
+index 3af9531..372de63 100644
+--- a/open_webui/utils/mfa.py
++++ b/open_webui/utils/mfa.py
+@@ -23,6 +23,7 @@ from open_webui.internal.db import get_async_db
+ from open_webui.models.auths import Auth, AuthModel, Auths, MfaChallenge, MfaData, MfaLimit, MfaResetTicket
+ from open_webui.models.config import Config
+ from open_webui.models.users import Users
++from open_webui.utils.session_epoch import current_session_epoch, session_epoch_is_current
+ from pydantic import BaseModel, StrictBool, ValidationError
+ from sqlalchemy import select, update
+ from sqlalchemy.exc import SQLAlchemyError
+@@ -176,6 +177,7 @@ def new_challenge(auth: AuthModel, kind: str, auth_method: str, auth_time: int,
+         auth_method=auth_method,
+         auth_time=auth_time,
+         session_stamp=auth.session_stamp,
++        owui_session_epoch=current_session_epoch(),
+         **context,
+     )
+ 
+@@ -219,6 +221,7 @@ async def load_challenge(token: str, kinds: set[str], *, attempt: bool = False):
+             or challenge.type not in kinds
+             or challenge.expires_at <= int(time.time())
+             or challenge.session_stamp != auth.session_stamp
++            or not session_epoch_is_current(challenge.owui_session_epoch)
+             or not hmac.compare_digest(challenge.token_hash, token_hash(token))
+         ):
+             raise HTTPException(401, 'This authentication step expired. Please start again.')
+@@ -360,6 +363,7 @@ async def redeem_mfa_reset_token(token: str, reset_token: str):
+         not mfa.reset_required
+         or ticket is None
+         or ticket.expires_at <= int(time.time())
++        or not session_epoch_is_current(ticket.owui_session_epoch)
+         or not hmac.compare_digest(ticket.token_hash, token_hash(reset_token))
+     ):
+         raise HTTPException(401, 'Invalid or expired operator recovery token.')
+@@ -378,6 +382,8 @@ async def redeem_mfa_reset_token(token: str, reset_token: str):
+ 
+ 
+ async def reset_mfa(email: str, reason: str) -> str:
++    # Read first: without a valid session epoch the command changes nothing.
++    epoch = current_session_epoch()
+     user = await Users.get_user_by_email(email.strip().lower())
+     if user is None:
+         raise ValueError('User not found.')
+@@ -394,7 +400,9 @@ async def reset_mfa(email: str, reason: str) -> str:
+     mfa.recovery_hashes = []
+     mfa.login_challenge = mfa.manage_challenge = None
+     mfa.reset_required = True
+-    mfa.reset_ticket = MfaResetTicket(token_hash=token_hash(ticket), expires_at=int(time.time()) + 1800)
++    mfa.reset_ticket = MfaResetTicket(
++        token_hash=token_hash(ticket), expires_at=int(time.time()) + 1800, owui_session_epoch=epoch
++    )
+     await save_mfa(auth, mfa, revoke=True)
+     await record_mfa_event('auth.mfa.reset_completed', user.id, reason=reason)
+     return ticket
 diff --git a/open_webui/utils/session_epoch.py b/open_webui/utils/session_epoch.py
 new file mode 100644
+index 0000000..268db2e
 --- /dev/null
 +++ b/open_webui/utils/session_epoch.py
-@@ -0,0 +1,100 @@
-+"""Session-epoch enforcement seam for the exact Open WebUI 0.11.0 candidate.
+@@ -0,0 +1,120 @@
++"""Session-epoch check for the packaged Open WebUI.
 +
 +The service receives the current epoch as a read-only systemd credential.  This
 +module deliberately has no ledger mutation API: only the root-owned external
 +helper may advance the epoch across a whole-runtime restore.
++
++The credential is read on first use, and the value is kept for the life of the
++process.  Every stamp and every comparison uses that one value.
 +"""
 +
 +from __future__ import annotations
 +
 +import os
 +import stat
++import threading
 +from collections.abc import Mapping
 +from pathlib import Path
 +from typing import Any
@@ -135,6 +216,9 @@ new file mode 100644
 +SESSION_EPOCH_CLAIM = "owui_session_epoch"
 +MAX_SESSION_EPOCH = (1 << 63) - 1
 +MAX_SERIALIZED_EPOCH_BYTES = len(str(MAX_SESSION_EPOCH))
++
++_lock = threading.Lock()
++_current_epoch: int | None = None
 +
 +
 +class SessionEpochError(RuntimeError):
@@ -191,29 +275,82 @@ new file mode 100644
 +    )
 +
 +
++def current_session_epoch() -> int:
++    """Return the process's epoch, reading the credential on first use only.
++
++    A read that fails raises and is not kept, so the next call reads again.
++    """
++    global _current_epoch
++    with _lock:
++        if _current_epoch is None:
++            _current_epoch = read_current_session_epoch()
++        return _current_epoch
++
++
 +def _validate_epoch_value(value: int) -> int:
 +    if type(value) is not int or value < 0 or value > MAX_SESSION_EPOCH:
 +        raise SessionEpochError("session epoch must be a bounded integer")
 +    return value
 +
 +
-+def with_current_session_epoch(
-+    payload: Mapping[str, Any], current_epoch: int
-+) -> dict[str, Any]:
-+    """Return a JWT payload whose epoch claim cannot be supplied by the caller."""
-+    epoch = _validate_epoch_value(current_epoch)
-+    stamped = dict(payload)
-+    stamped[SESSION_EPOCH_CLAIM] = epoch
-+    return stamped
-+
-+
-+def token_epoch_is_current(claims: Mapping[str, Any], current_epoch: int) -> bool:
-+    """Accept only an exact integer epoch; bool and numeric strings fail closed."""
++def session_epoch_matches(value: object, current_epoch: int) -> bool:
++    """Accept only an exact integer equal to the epoch; bool and numeric strings fail closed."""
 +    try:
 +        epoch = _validate_epoch_value(current_epoch)
 +    except SessionEpochError:
 +        return False
-+    claim = claims.get(SESSION_EPOCH_CLAIM)
-+    return type(claim) is int and claim == epoch
++    return type(value) is int and value == epoch
++
++
++def session_epoch_is_current(value: object) -> bool:
++    """Compare a stamped value with the process's epoch."""
++    return session_epoch_matches(value, current_session_epoch())
++
++
++def with_current_session_epoch(payload: Mapping[str, Any]) -> dict[str, Any]:
++    """Return a copy stamped with the process's epoch, whatever value the caller supplied."""
++    stamped = dict(payload)
++    stamped[SESSION_EPOCH_CLAIM] = current_session_epoch()
++    return stamped
+diff --git a/open_webui/utils/sessions.py b/open_webui/utils/sessions.py
+index 3804a20..f4ef06b 100644
+--- a/open_webui/utils/sessions.py
++++ b/open_webui/utils/sessions.py
+@@ -20,6 +20,7 @@ from open_webui.models.config import Config
+ from open_webui.utils.auth import ALGORITHM, SESSION_SECRET, create_token, decode_token, revoke_session, verify_proof
+ from open_webui.utils.misc import parse_duration
+ from open_webui.utils.session_binding import BrowserProof, verify_browser_binding
++from open_webui.utils.session_epoch import with_current_session_epoch
+ from starlette.requests import HTTPConnection
+ 
+ REFRESH_COOKIE = 'refresh_token'
+@@ -63,15 +64,17 @@ def credentials(row, proof, refresh_issued_at=None):
+             {'id': row.user_id, 'sid': row.id, 'typ': 'session', 'exp': access_expiry, **proof},
+         )
+     refresh = jwt.encode(
+-        {
+-            'id': row.user_id,
+-            'sid': row.id,
+-            'typ': 'refresh',
+-            **proof,
+-            'jti': row.refresh_token_id,
+-            'iat': now if refresh_issued_at is None else refresh_issued_at,
+-            'exp': row.expires_at,
+-        },
++        with_current_session_epoch(
++            {
++                'id': row.user_id,
++                'sid': row.id,
++                'typ': 'refresh',
++                **proof,
++                'jti': row.refresh_token_id,
++                'iat': now if refresh_issued_at is None else refresh_issued_at,
++                'exp': row.expires_at,
++            }
++        ),
+         SESSION_SECRET,
+         algorithm=ALGORITHM,
+     )
 -- 
-2.51.0
+2.98.0
+

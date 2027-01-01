@@ -181,9 +181,14 @@ class ArgumentTests(unittest.TestCase):
     def setUp(self):
         self.runtime = tempfile.TemporaryDirectory()
         self.addCleanup(self.runtime.cleanup)
-        patcher = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.runtime.name})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # A kit staged at the real default root must not supply these tests' values.
+        default_root = Path(self.runtime.name).resolve() / "default-root"
+        for patcher in (
+            mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.runtime.name}),
+            mock.patch.object(kit_module, "DEFAULT_ROOT", default_root),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def kit(self, *argv):
         return kit_module.kit_from_args(kit_module.parser().parse_args(list(argv)))

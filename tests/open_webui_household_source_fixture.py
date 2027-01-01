@@ -4,53 +4,67 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-# The listed files, byte for byte, from the Open WebUI 0.11.4 sdist that
-# packages/open-webui/PKGBUILD pins (sha256 1f1a3166...97be0), with the
-# open_webui-0.11.4/ prefix dropped. To regenerate it, write a GNU-format tar
-# with Python's tarfile: every file plus its parent directories, sorted by
-# name, mtime 0, uid and gid 0, empty user and group names, modes 0755 and
-# 0644. Then compress it with `gzip -n -6`.
-SOURCE_BUNDLE = (
-    REPO_ROOT
-    / "tools"
-    / "fixtures"
-    / "open-webui-household"
-    / "open-webui-0.11.4-pristine-patch-preimages.tar.gz"
-)
-SOURCE_BUNDLE_SHA256 = (
-    "0f9d6e793b0a5754ab4059a821555eda9ac1fb587a584ec915246b3d691fc4c2"
-)
-EXPECTED_SOURCE_FILES = frozenset(
-    {
-        "backend/open_webui/__init__.py",
-        "backend/open_webui/main.py",
-        "backend/open_webui/models/config.py",
-        "backend/open_webui/retrieval/models/external.py",
-        "backend/open_webui/retrieval/utils.py",
-        "backend/open_webui/routers/retrieval.py",
-        "backend/open_webui/tools/builtin.py",
-        "backend/open_webui/utils/auth.py",
-        "backend/open_webui/utils/middleware.py",
-        "backend/open_webui/utils/tools.py",
-        "src/lib/apis/retrieval/index.ts",
-        "src/lib/components/admin/Settings/Documents.svelte",
-    }
-)
+FIXTURE_ROOT = REPO_ROOT / "tools" / "fixtures" / "open-webui-household"
+# The bundle holds the listed files, byte for byte, from the Open WebUI 0.14.3
+# sdist that packages/open-webui/PKGBUILD pins, with the open_webui-0.14.3/
+# prefix dropped. In this bundle, subagents.py, timers.py, and tool_approval.py
+# come from the upstream commit that 0005 names, whose copies of the other
+# files are the same as the sdist's. models/apps.py, socket/apps.py,
+# utils/automations.py, and utils/headers.py come from the same 0.14.3 release
+# for the machine tunnel, forwarded-auth, and app-reconnection tests.
+# To regenerate a bundle, write a GNU-format tar with Python's tarfile: every
+# file plus its parent directories, sorted by name, mtime 0, uid and gid 0,
+# empty user and group names, modes 0755 and 0644. Then compress it with
+# `gzip -n -6`.
+SOURCE_BUNDLES = {
+    "0.14.3": (
+        FIXTURE_ROOT / "open-webui-0.14.3-pristine-patch-preimages.tar.gz",
+        "02f2a7dd61e8833e2ee4c8c9f4938da555b851a5016b8418fab66ed047d05e71",
+        frozenset(
+            {
+                "backend/open_webui/main.py",
+                "backend/open_webui/models/apps.py",
+                "backend/open_webui/retrieval/external.py",
+                "backend/open_webui/retrieval/models/external.py",
+                "backend/open_webui/retrieval/utils.py",
+                "backend/open_webui/routers/mcp.py",
+                "backend/open_webui/routers/retrieval.py",
+                "backend/open_webui/socket/apps.py",
+                "backend/open_webui/tools/builtin.py",
+                "backend/open_webui/tools/knowledge_fs.py",
+                "backend/open_webui/tools/visualizations.py",
+                "backend/open_webui/utils/automations.py",
+                "backend/open_webui/utils/chat_id.py",
+                "backend/open_webui/utils/context_compaction.py",
+                "backend/open_webui/utils/headers.py",
+                "backend/open_webui/utils/middleware.py",
+                "backend/open_webui/utils/misc.py",
+                "backend/open_webui/utils/models.py",
+                "backend/open_webui/utils/subagents.py",
+                "backend/open_webui/utils/timers.py",
+                "backend/open_webui/utils/tool_approval.py",
+                "backend/open_webui/utils/tools.py",
+            }
+        ),
+    ),
+}
 
 
-def materialize_exact_open_webui_source() -> tuple[tempfile.TemporaryDirectory, Path]:
-    bundle = SOURCE_BUNDLE.read_bytes()
-    digest = hashlib.sha256(bundle).hexdigest()
-    if digest != SOURCE_BUNDLE_SHA256:
+def materialize_exact_open_webui_source(
+    version: str = "0.14.3",
+) -> tuple[tempfile.TemporaryDirectory, Path]:
+    bundle, expected_digest, expected_files = SOURCE_BUNDLES[version]
+    digest = hashlib.sha256(bundle.read_bytes()).hexdigest()
+    if digest != expected_digest:
         raise RuntimeError(f"Open WebUI source fixture digest mismatch: {digest}")
 
     temporary = tempfile.TemporaryDirectory()
     source_root = Path(temporary.name)
     try:
-        with tarfile.open(SOURCE_BUNDLE, mode="r:gz") as archive:
+        with tarfile.open(bundle, mode="r:gz") as archive:
             members = archive.getmembers()
             files = frozenset(member.name for member in members if member.isfile())
-            if files != EXPECTED_SOURCE_FILES:
+            if files != expected_files:
                 raise RuntimeError("Open WebUI source fixture member set mismatch")
             if any(not (member.isfile() or member.isdir()) for member in members):
                 raise RuntimeError(

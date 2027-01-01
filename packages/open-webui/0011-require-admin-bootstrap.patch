@@ -1,21 +1,22 @@
 From: Ivan D Vasin <ivan@nisavid.io>
 Subject: [PATCH] Require protected first-admin bootstrap and an administrator at startup
-X-Open-WebUI-Commit: 8bd8b4fac5e059578ac0c74b3c18d11139f88b7d
-X-Open-WebUI-Sdist-SHA256: 1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0
+X-Open-WebUI-Commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
+X-Open-WebUI-Sdist-SHA256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89
 
-An empty restored database must not reopen remote first-administrator signup.
-Require an administrator before startup completes, and gate the shared auth
-insertion seam before it stages either row. Only credential-driven startup may
-opt into initial admin creation; existing users forbid that opt-in. Normal
-commissioned restarts and later household user creation remain unchanged.
+Require an unarchived administrator in the database before startup completes,
+and gate Auths.insert_new_auth before staging either row.
 
-Apply after 0006: its authentication utility changes are disjoint from this
-patch's startup-only creation call. No database schema or migration changes.
+Only credential-driven startup (create_admin_user) passes initial_admin=True,
+which succeeds only for role='admin' when the user table has no rows, including
+archived users. Every other caller of Auths.insert_new_auth requires an
+existing unarchived administrator (Users.get_super_admin_user).
+
+Apply after 0005 and 0006. No database schema or migration changes.
 
 diff --git a/backend/open_webui/models/auths.py b/backend/open_webui/models/auths.py
 --- a/backend/open_webui/models/auths.py
 +++ b/backend/open_webui/models/auths.py
-@@ -110,9 +110,20 @@
+@@ -336,9 +336,20 @@
          role: str = 'pending',
          oauth: dict | None = None,
          db: AsyncSession | None = None,
@@ -24,8 +25,8 @@ diff --git a/backend/open_webui/models/auths.py b/backend/open_webui/models/auth
      ) -> UserModel | None:
          """Create an Auth + User pair inside a single transaction."""
          async with get_async_db_context(db) as session:
-+            # Only credential-driven startup may create the first administrator.
-+            # HTTP, LDAP, trusted-header, and OAuth callers all use this seam.
++            # Allow initial administrator creation only through credential-driven
++            # startup when the user table is empty; require an active admin otherwise.
 +            # Check before staging either row so denial has no write side effects.
 +            if initial_admin:
 +                if role != 'admin' or await Users.has_users(db=session):
@@ -33,13 +34,13 @@ diff --git a/backend/open_webui/models/auths.py b/backend/open_webui/models/auth
 +            elif await Users.get_super_admin_user(db=session) is None:
 +                return None
 +
-             log.info('insert_new_auth')
+             log.debug('insert_new_auth')
  
              new_id = str(uuid.uuid4())
 diff --git a/backend/open_webui/utils/auth.py b/backend/open_webui/utils/auth.py
 --- a/backend/open_webui/utils/auth.py
 +++ b/backend/open_webui/utils/auth.py
-@@ -653,6 +653,7 @@
+@@ -722,6 +722,7 @@
              password=hashed,
              name=name,
              role='admin',
@@ -50,12 +51,11 @@ diff --git a/backend/open_webui/utils/auth.py b/backend/open_webui/utils/auth.py
 diff --git a/backend/open_webui/main.py b/backend/open_webui/main.py
 --- a/backend/open_webui/main.py
 +++ b/backend/open_webui/main.py
-@@ -379,6 +379,14 @@
+@@ -469,6 +469,13 @@
              # Disable signup since we now have an admin
              await Config.upsert({'ui.enable_signup': False})
  
-+    # Refuse service readiness after database loss or an incomplete restore.
-+    # A failed credential bootstrap must not expose first-user registration.
++    # Require an unarchived administrator before startup completes.
 +    if await Users.get_super_admin_user() is None:
 +        raise RuntimeError(
 +            'Open WebUI requires an administrator: restore a commissioned database '

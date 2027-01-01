@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python -IS
 """Advance the root-owned Open WebUI session epoch outside restore state."""
 
 from __future__ import annotations
@@ -13,6 +13,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
+
+# The package uses no orjson, not even the system's; see
+# open-webui-sitecustomize.py in the package source.
+sys.modules["orjson"] = None
 
 DEFAULT_LEDGER_PATH = Path("/var/lib/open-webui-session-epoch/current")
 MAX_SESSION_EPOCH = (1 << 63) - 1

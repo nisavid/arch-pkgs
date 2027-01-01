@@ -1,6 +1,6 @@
 --- a/backend/open_webui/__init__.py
 +++ b/backend/open_webui/__init__.py
-@@ -34,9 +34,17 @@ def main(
+@@ -36,9 +36,17 @@
  
  @app.command()
  def serve(
@@ -20,7 +20,7 @@
      os.environ['FROM_INIT_PY'] = 'true'
      if os.getenv('WEBUI_SECRET_KEY') is None:
          typer.echo('Loading WEBUI_SECRET_KEY from file, not provided as an environment variable.')
-@@ -81,15 +89,19 @@ def serve(
+@@ -83,15 +91,19 @@
      # asyncio.run() respect the WindowsSelectorEventLoopPolicy set in db.py.
      loop = 'none' if sys.platform == 'win32' else 'auto'
  
@@ -28,13 +28,13 @@
 -        'open_webui.main:app',
 -        host=host,
 -        port=port,
--        forwarded_allow_ips='*',
+-        forwarded_allow_ips=os.getenv('FORWARDED_ALLOW_IPS', '*'),
 -        workers=UVICORN_WORKERS,
 -        ws_per_message_deflate=UVICORN_WS_PER_MESSAGE_DEFLATE,
 -        loop=loop,
 -    )
 +    options = {
-+        'forwarded_allow_ips': '*',
++        'forwarded_allow_ips': os.getenv('FORWARDED_ALLOW_IPS', '*'),
 +        'workers': UVICORN_WORKERS,
 +        'ws_per_message_deflate': UVICORN_WS_PER_MESSAGE_DEFLATE,
 +        'loop': loop,

@@ -1,0 +1,33 @@
+# Search the shared Qdrant collections without asking for new indexes.
+# Open WebUI commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
+# Open WebUI 0.14.3 sdist SHA-256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89
+# Rule: in the multitenancy client, a filtered search() goes straight to the
+# query. Upstream first asks Qdrant to create payload indexes, and Qdrant
+# refuses that (HTTP 403) for the packaged collection-scoped runtime token.
+# Unchanged: the tenant condition and the caller's filter, unfiltered searches,
+# and the indexes made along with a new collection.
+# tests/test_open_webui_qdrant_filtered_search.py covers this behavior.
+# Details: packages/open-webui/README.md, Qdrant Filtered Search
+
+diff --git a/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py b/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py
+index b36c9b0..db2f6cd 100644
+--- a/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py
++++ b/backend/open_webui/retrieval/vector/dbs/qdrant_multitenancy.py
+@@ -55,7 +55,6 @@ class QdrantClient(VectorDBBase):
+         self.GRPC_PORT = QDRANT_GRPC_PORT
+         self.QDRANT_TIMEOUT = QDRANT_TIMEOUT
+         self.QDRANT_HNSW_M = QDRANT_HNSW_M
+-        self.indexed_collections: set[str] = set()
+ 
+         if not self.QDRANT_URI:
+             raise ValueError('QDRANT_URI is not set. Please configure it in the environment variables.')
+@@ -283,9 +282,6 @@ class QdrantClient(VectorDBBase):
+ 
+         conditions = [_tenant_filter(tenant_id)]
+         if filter:
+-            if mt_collection not in self.indexed_collections:
+-                self._create_payload_indexes(mt_collection)
+-                self.indexed_collections.add(mt_collection)
+             conditions.extend(_metadata_filter(key, op, value) for key, op, value in iter_filter_conditions(filter))
+         query_response = self.client.query_points(
+             collection_name=mt_collection,

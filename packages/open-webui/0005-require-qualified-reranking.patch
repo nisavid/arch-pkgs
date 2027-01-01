@@ -1,26 +1,109 @@
-# Household fail-closed RAG patch.
-# Open WebUI commit: 8bd8b4fac5e059578ac0c74b3c18d11139f88b7d
-# Open WebUI 0.11.4 sdist SHA-256: 1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0
-# The package installs open-webui-rag-gate.py as open_webui/retrieval/rag_gate.py before build.
-# App startup remains available for ordinary chat when qualification fails; authenticated /api/v1/retrieval/health stays 503.
-# Gate scope: knowledge-base content, anything attached to a model or folder as knowledge, and chat attachments of any kind. For notes, the gate covers notes attached as knowledge to the chat's model or the chat's folder.
-# Personal data outside the gate means only the notes, chats, and memories tools and features: a note attached as knowledge only to a different model or folder, reached from another chat, goes through those personal-notes features and stays outside the gate.
-# Gate closed: a chat with any attachment returns the 503 detail, even on a model whose file context capability is off. The builtin query_*_files, grep_*_files, view_file, and view_knowledge_file tools, and view_note for a note attached as knowledge to the chat's model or folder, return it as a tool error before reading anything; search_notes omits those notes.
-# Gate qualified: explicitly requested content is allowed whole, including full-context items and text, note, chat, and url attachments; search results are reranked. The global full-context and embedding-and-retrieval bypass modes, and hybrid search turned off, stay refused even when qualified: a chat with any attachment returns the 503 detail under any of them, whether the model's file context capability is on or off.
-# Hybrid-search errors: when hybrid search raises anything but RAGUnavailableError, the request fails with the gate's 503 instead of upstream's unreranked vector-search fallback. The gate stays qualified, so the health probe stays 200 and the next request retries.
-# Failed collection prefetch: when hybrid search's prefetch get() raises, the request fails with the same 503 instead of skipping that collection as empty. A collection that get() reports missing is still skipped, and the gate stays qualified (#98). For hybrid-search errors and a failed prefetch alike, the builtin query_*_files tools return the 503 detail as a tool error instead of failing the chat.
-# Empty candidates: RerankCompressor keeps 0.11.4's early return of [] without calling the reranker, and the gate stays qualified. Nothing unreranked reaches chat, and closing the gate on an empty knowledge base would only cause an outage.
-# tests/test_open_webui_household_rag_gate.py pins each gate path above.
+# Fail-closed gate for document retrieval.
+# Open WebUI commit: dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
+# Open WebUI 0.14.3 sdist SHA-256: 2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89
+# The package installs open-webui-rag-gate.py as open_webui/retrieval/rag_gate.py before the build.
+# Rule: passages that a document search returns reach the model only when the qualified reranker scored them. Whole documents reach it only when the user asked for them, or through the qualified gate. Otherwise the request gets an error with a fixed detail: HTTP 503 from chat completion, /query/doc, and /query/collection, and a tool error from a built-in tool.
+# Qualification: startup, and each save of the document settings, sends the external reranker one query with a known answer. The gate opens for that reranker's URL, model, and credential only, and a failed rerank by that reranker closes it. The app starts and ordinary chat works while the gate is closed. GET /api/v1/retrieval/health answers 200 or 503.
+# Chat files: a file that the user attached to the chat goes whole while the running total, in the order of attachment, stays within one third of the token threshold declared for the model, or of the global one. The rest are searched. An attached text goes whole only when the item carries the text itself. A file set to use the whole document always goes whole, and counts. For a saved chat, a file counts as attached only when the server's record of the chat holds it, as a file of the chat or in a stored user message. A file that a request picks up from a folder, model knowledge, a web search, or a filter does not count as attached, in that request or a later one. Files from a folder, a knowledge base, the model's knowledge, or a web search never go whole for being small.
+# Gate closed: a chat whose files all go whole still works. One file that needs a search refuses the whole chat, so that no file is dropped without notice. An attached file with no text, such as a video that the model cannot take, adds nothing to the chat and does not cause a refusal. A file whose text could not be read is refused while the gate is closed.
+# Global modes: full context, embedding and retrieval bypass, hybrid search turned off, and any reranking engine other than external are refused for every document, even when the gate is qualified.
+# Outside the gate: notes, chats, memories, and canvases. A note attached as knowledge to the chat's model or folder is gated.
+# Errors: a hybrid search that raises, a collection that can't be read, and a failed read of a requested document all refuse the request. A missing collection is skipped. An empty candidate list returns nothing. None of these closes the gate.
+# Built-in tools: each one is wrapped where the tool list is built, under a policy in the gate module. Tools that open a document by name or match exact text run only while the gate is qualified. The reranker scores search results, so it does not score what these tools return. A tool without a policy is refused.
+# tests/test_open_webui_household_rag_gate.py covers this behavior.
+diff --git a/backend/open_webui/main.py b/backend/open_webui/main.py
+index 520d98f..54384a4 100644
+--- a/backend/open_webui/main.py
++++ b/backend/open_webui/main.py
+@@ -205,6 +205,7 @@ from open_webui.routers import (
+     utils,
+     videos,
+ )
++from open_webui.retrieval.rag_gate import RAGUnavailableError
+ from open_webui.routers.retrieval import (
+     get_app_embedding_function,
+     load_embedding_model,
+@@ -619,6 +620,11 @@ app = FastAPI(
+ )
+ 
+ 
++@app.exception_handler(RAGUnavailableError)
++async def rag_unavailable_handler(request: Request, exc: RAGUnavailableError):
++    return JSONResponse(status_code=exc.status_code, content={'detail': str(exc)})
++
++
+ @app.exception_handler(RecurrenceEvaluationTimeout)
+ async def recurrence_timeout_handler(request: Request, exc: RecurrenceEvaluationTimeout):
+     return JSONResponse(status_code=400, content={'detail': str(exc)})
+@@ -2005,6 +2011,8 @@ async def chat_completion(
+             return await process_chat(request, form_data, user, metadata, model, tasks)
+         except HTTPException:
+             raise
++        except RAGUnavailableError as e:
++            raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+         except Exception as e:
+             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+ 
+diff --git a/backend/open_webui/retrieval/external.py b/backend/open_webui/retrieval/external.py
+index e710b3d..a2a14af 100644
+--- a/backend/open_webui/retrieval/external.py
++++ b/backend/open_webui/retrieval/external.py
+@@ -634,6 +634,10 @@ async def retrieve_external_knowledge_for_connection(
+     count: int,
+     user=None,
+ ) -> dict:
++    from open_webui.retrieval.utils import require_app_document_retrieval
++
++    await require_app_document_retrieval(request.app)
++
+     auth_config = connection.get('auth_config') or {}
+     if not connection.get('enabled', True):
+         raise RuntimeError('External knowledge connection is disabled')
+@@ -656,22 +660,19 @@ async def retrieve_external_knowledge_for_connection(
+         *(retrieve(connection, auth_config, knowledge, query, count, embedding_function) for query in queries)
+     )
+ 
+-    if (connection.get('config') or {}).get('rerank'):
+-        query_chunks = await asyncio.gather(
+-            *(
+-                _rerank(request, query, query_result, embedding_function, user)
+-                for query, query_result in zip(queries, query_chunks)
+-            )
++    # Always rerank, whatever the connection's own rerank setting says.
++    query_chunks = await asyncio.gather(
++        *(
++            _rerank(request, query, query_result, embedding_function, user)
++            for query, query_result in zip(queries, query_chunks)
+         )
+-        # Reranker scores share one scale, so merge by score like internal knowledge.
+-        merged = sorted(
+-            (chunk for result in query_chunks for chunk in result),
+-            key=lambda chunk: float('-inf') if chunk['distance'] is None else chunk['distance'],
+-            reverse=True,
+-        )
+-    else:
+-        # Score direction differs per provider and metric, so merge by rank
+-        merged = (chunk for chunks_at_rank in zip_longest(*query_chunks) for chunk in chunks_at_rank if chunk)
++    )
++    # Reranker scores share one scale, so merge by score like internal knowledge.
++    merged = sorted(
++        (chunk for result in query_chunks for chunk in result),
++        key=lambda chunk: float('-inf') if chunk['distance'] is None else chunk['distance'],
++        reverse=True,
++    )
+ 
+     seen_contents = set()
+     for chunk in merged:
 diff --git a/backend/open_webui/retrieval/models/external.py b/backend/open_webui/retrieval/models/external.py
-index a66a2c5..82b99e2 100644
+index 30f5827..b2c22fa 100644
 --- a/backend/open_webui/retrieval/models/external.py
 +++ b/backend/open_webui/retrieval/models/external.py
-@@ -1,10 +1,20 @@
+@@ -1,10 +1,21 @@
  import logging
 -from typing import List, Optional, Tuple
--from urllib.parse import quote
 +import math
 +from typing import List, Tuple
+ from urllib.parse import quote
  
  import requests
  from open_webui.env import ENABLE_FORWARD_USER_INFO_HEADERS, REQUESTS_VERIFY
@@ -30,151 +113,189 @@ index a66a2c5..82b99e2 100644
 +    RAG_QUALIFICATION_QUERY,
 +    RAGUnavailableError,
 +    close_required_reranker,
-+    configure_required_reranker,
 +    qualify_required_reranker,
 +    require_required_reranker,
++    reranker_identity,
 +    validate_external_rerank_results,
 +)
  from open_webui.utils.headers import include_user_info_headers
  
  log = logging.getLogger(__name__)
-@@ -16,14 +26,24 @@ class ExternalReranker(BaseReranker):
+@@ -16,14 +27,29 @@ class ExternalReranker(BaseReranker):
          api_key: str,
          url: str = 'http://localhost:8080/v1/rerank',
          model: str = 'reranker',
 -        timeout: Optional[int] = None,
-+        timeout: float = 30.0,
++        timeout: float | str | None = None,
      ):
-+        configure_required_reranker(True)
-+        if (
-+            isinstance(timeout, bool)
-+            or not isinstance(timeout, (int, float))
-+            or not math.isfinite(timeout)
-+            or timeout <= 0
-+        ):
-+            raise RAGUnavailableError()
          self.api_key = api_key
          self.url = url
          self.model = model
--        self.timeout = timeout
-+        self.timeout = float(timeout)
+         self.timeout = timeout
++        self.rag_identity = reranker_identity(url, model, api_key)
  
 -    def predict(self, sentences: List[Tuple[str, str]], user=None) -> Optional[List[float]]:
++    def _finite_timeout(self) -> float:
++        if isinstance(self.timeout, bool):
++            raise RAGUnavailableError()
++        try:
++            timeout = float(self.timeout)
++        except (TypeError, ValueError):
++            raise RAGUnavailableError() from None
++        if not math.isfinite(timeout) or timeout <= 0:
++            raise RAGUnavailableError()
++        return timeout
++
 +    def _predict(self, sentences: List[Tuple[str, str]], user=None) -> List[float]:
 +        if not sentences:
 +            raise RAGUnavailableError()
++        timeout = self._finite_timeout()
          query = sentences[0][0]
          docs = [i[1] for i in sentences]
  
-@@ -36,7 +56,6 @@ class ExternalReranker(BaseReranker):
- 
-         try:
-             log.info('ExternalReranker:predict:model %s', self.model)
--            log.info('ExternalReranker:predict:query %s', query)
- 
-             headers = {
-                 'Content-Type': 'application/json',
-@@ -56,14 +75,31 @@ class ExternalReranker(BaseReranker):
+@@ -49,20 +75,33 @@ class ExternalReranker(BaseReranker):
+                 f'{self.url}',
+                 headers=headers,
+                 json=payload,
+-                timeout=self.timeout,
++                timeout=timeout,
+                 verify=REQUESTS_VERIFY,
+             )
  
              r.raise_for_status()
              data = r.json()
-+            if not isinstance(data, dict):
-+                raise RAGUnavailableError()
-+            return validate_external_rerank_results(data.get('results'), len(docs))
-+        except RAGUnavailableError:
-+            raise
-+        except Exception as e:
-+            raise RAGUnavailableError() from e
- 
+-
 -            if 'results' in data:
 -                sorted_results = sorted(data['results'], key=lambda x: x['index'])
 -                return [result['relevance_score'] for result in sorted_results]
 -            else:
 -                log.error('No results found in external reranking response')
 -                return None
+-
++            if not isinstance(data, dict):
++                raise RAGUnavailableError()
++            return validate_external_rerank_results(data.get('results'), len(docs))
+         except Exception as e:
+             log.error('Error in external reranking: %s', type(e).__name__)
+-            return None
++            raise RAGUnavailableError() from e
++
 +    def qualify(self) -> None:
++        """Open the gate for this reranker if it ranks the known pair correctly; close it otherwise."""
 +        try:
-+            scores = self._predict(
-+                [
-+                    (RAG_QUALIFICATION_QUERY, document)
-+                    for document in RAG_QUALIFICATION_DOCUMENTS
-+                ]
-+            )
-+            qualify_required_reranker(scores)
++            scores = self._predict([(RAG_QUALIFICATION_QUERY, document) for document in RAG_QUALIFICATION_DOCUMENTS])
++            qualify_required_reranker(scores, self.rag_identity)
 +        except RAGUnavailableError:
 +            close_required_reranker()
 +            raise
- 
--        except Exception as e:
--            log.exception(f'Error in external reranking: {e}')
--            return None
++
 +    def predict(self, sentences: List[Tuple[str, str]], user=None) -> List[float]:
 +        require_required_reranker(self)
 +        try:
 +            return self._predict(sentences, user=user)
 +        except RAGUnavailableError:
-+            close_required_reranker()
++            # Another reranker may have qualified during this call.
++            close_required_reranker(self.rag_identity)
 +            raise
 diff --git a/backend/open_webui/retrieval/utils.py b/backend/open_webui/retrieval/utils.py
-index 055f750..dff18c1 100644
+index 7ba57b0..1d226dd 100644
 --- a/backend/open_webui/retrieval/utils.py
 +++ b/backend/open_webui/retrieval/utils.py
-@@ -46,6 +46,12 @@ from open_webui.models.notes import Notes
- from open_webui.models.config import Config
+@@ -6,6 +6,7 @@ import logging
+ import os
+ import re
+ import time
++from functools import cache
+ from typing import Any, Awaitable, Optional, Union
+ from urllib.parse import quote
+ 
+@@ -14,6 +15,7 @@ import numpy as np
+ import requests
+ import tiktoken
+ from fastapi import HTTPException
++from sqlalchemy import select
+ from open_webui.config import (
+     EMBEDDING_PREFIX_FIELD_NAME,
+     VECTOR_DB,
+@@ -33,10 +35,12 @@ from open_webui.env import (
+     RETRIEVAL_SOURCE_METADATA_KEYS,
+     USE_SLIM,
+ )
++from open_webui.internal.db import get_async_db_context
+ from open_webui.models.access_grants import AccessGrants
+ from open_webui.models.artifacts import Artifacts
+ from open_webui.models.canvases import Canvases
+-from open_webui.models.chats import Chats
++from open_webui.models.chat_messages import ChatMessage
++from open_webui.models.chats import ChatFile, Chats
+ from open_webui.models.files import Files
+ from open_webui.models.folders import Folders
+ from open_webui.models.knowledge import Knowledges
+@@ -45,17 +49,33 @@ from open_webui.models.config import Config
  from open_webui.models.users import UserModel
+ from open_webui.retrieval.loaders.base import Document
  from open_webui.retrieval.loaders.youtube import YoutubeLoader
 +from open_webui.retrieval.rag_gate import (
++    ALLOW_WHOLE_FILES_WHILE_CLOSED,
++    PICKED_UP,
++    RAG_MODE_KEYS,
 +    RAGUnavailableError,
++    attachment_key,
 +    close_required_reranker,
-+    require_safe_retrieval_mode,
++    count_tokens,
++    require_required_reranker,
++    require_safe_retrieval_modes,
++    select_whole_files,
 +    validate_rerank_scores,
++    whole_file_budget,
 +)
  from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
  from open_webui.retrieval.external import retrieve_external_knowledge
  from open_webui.retrieval.vector.factory import get_vector_db_client
-@@ -485,6 +491,8 @@ async def query_doc_with_native_hybrid_search(
-             'documents': [documents],
-             'metadatas': [metadatas],
-         }
-+    except RAGUnavailableError:
-+        raise
-     except Exception as e:
-         log.debug('Native hybrid search failed for %s, falling back to legacy hybrid search: %s', collection_name, e)
-         return None
-@@ -705,19 +713,27 @@ async def query_collection(
+ from open_webui.retrieval.vector.main import GetResult, SearchResult
+ from open_webui.retrieval.web.utils import get_web_loader
++from open_webui.utils.access_control import get_model_info
+ from open_webui.utils.access_control.artifacts import has_artifact_access
+ from open_webui.utils.access_control.canvases import has_canvas_access
+ from open_webui.utils.access_control.files import get_owner_accessible_folder_files, has_access_to_file
+ from open_webui.utils.access_control.folders import has_folder_access
+ from open_webui.utils.access_control.notes import has_note_access
+ from open_webui.utils.canvases import view_canvas
++from open_webui.utils.chat_id import is_saved_chat_id
+ from open_webui.utils.headers import get_json_bearer_headers, include_user_info_headers
+ from open_webui.utils.json_codec import JSONCodec
+ from open_webui.utils.misc import bm25_scores, get_content_from_message, get_message_list, strict_match_mime_type
+@@ -496,6 +516,7 @@ async def query_doc_with_hybrid_search(
+     enable_enriched_texts: bool = False,
+     native_hybrid_search: bool = True,
  ) -> dict:
-     config = await Config.get_many(
-         'rag.enable_hybrid_search',
-+        'rag.bypass_embedding_and_retrieval',
-         'rag.top_k_reranker',
-         'rag.relevance_threshold',
++    await require_reranked_retrieval(reranking_function)
+     if native_hybrid_search and not enable_enriched_texts:
+         native_result = await query_doc_with_native_hybrid_search(
+             collection_name=collection_name,
+@@ -655,6 +676,8 @@ def get_all_items_from_collections(collection_names: list[str]) -> dict:
+                     results.append(result.model_dump())
+             except Exception as e:
+                 log.exception(f'Error when querying the collection: {e}')
++                # A failed read is not an empty collection.
++                raise RAGUnavailableError() from e
+         else:
+             pass
+ 
+@@ -677,10 +700,11 @@ async def query_collection(
          'rag.hybrid_bm25_weight',
          'rag.enable_hybrid_search_enriched_texts',
      )
-+    reranking_function = (
-+        (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents))
-+        if request and request.app.state.RERANKING_FUNCTION
-+        else None
-+    )
-+    require_safe_retrieval_mode(
-+        reranking_function,
-+        hybrid_search=config.get('rag.enable_hybrid_search') is True,
-+        bypass_embedding_and_retrieval=(
-+            config.get('rag.bypass_embedding_and_retrieval') is True
-+        ),
-+    )
++    reranking_function = await get_app_reranking_function(request.app, user) if request else None
++    await require_reranked_retrieval(reranking_function)
      # When request is provided, try hybrid search + reranking if enabled
      if request and config.get('rag.enable_hybrid_search'):
          try:
--            reranking_function = (
--                (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents))
--                if request.app.state.RERANKING_FUNCTION
--                else None
--            )
+-            reranking_function = await get_app_reranking_function(request.app, user)
              return await query_collection_with_hybrid_search(
                  collection_names=collection_names,
                  queries=queries,
-@@ -729,8 +745,12 @@ async def query_collection(
+@@ -692,8 +716,12 @@ async def query_collection(
                  hybrid_bm25_weight=config.get('rag.hybrid_bm25_weight'),
                  enable_enriched_texts=config.get('rag.enable_hybrid_search_enriched_texts'),
              )
@@ -182,78 +303,372 @@ index 055f750..dff18c1 100644
 +            raise
          except Exception as e:
 -            log.debug('Hybrid search failed, falling back to vector search: %s', e)
-+            # The vector-search fallback below never reranks; fail closed instead.
++            # The vector search below never reranks.
 +            log.error('Hybrid search failed; refusing the unreranked vector-search fallback: %s', e)
 +            raise RAGUnavailableError() from e
  
      results = []
      last_error = None
-@@ -838,7 +858,8 @@ async def query_collection_with_hybrid_search(
+@@ -761,6 +789,7 @@ async def query_collection_with_hybrid_search(
+     hybrid_bm25_weight: float,
+     enable_enriched_texts: bool = False,
+ ) -> dict:
++    await require_reranked_retrieval(reranking_function)
+     results = []
+     last_error = None
+     failed_collection_names = set()
+@@ -797,8 +826,8 @@ async def query_collection_with_hybrid_search(
              return name, await ASYNC_VECTOR_DB_CLIENT.get(collection_name=name)
          except Exception as e:
              log.exception(f'Failed to fetch collection {name}: {e}')
+-            failed_collection_names.add(name)
 -            return name, None
-+            # A failed fetch is not an empty collection; fail closed instead of skipping it.
++            # A failed fetch is not an empty collection.
 +            raise RAGUnavailableError() from e
  
      collection_results = dict(await asyncio.gather(*(_fetch_collection(name) for name in collection_names)))
  
-@@ -860,6 +881,8 @@ async def query_collection_with_hybrid_search(
-                 native_hybrid_search=False,
-             )
-             return result, None, collection_name
-+        except RAGUnavailableError:
-+            raise
-         except Exception as e:
-             return None, e, collection_name
+@@ -850,8 +879,8 @@ async def query_collection_with_hybrid_search(
+             exc_info=last_error,
+         )
  
-@@ -1381,9 +1404,20 @@ async def get_sources_from_items(
-     full_context=False,
-     user: UserModel | None = None,
- ):
--    log.debug('items: %s %s %s %s %s', items, queries, embedding_function, reranking_function, full_context)
+-    if failed_collection_names and not results:
+-        raise Exception('Hybrid search failed for all collections. Using Non-hybrid search as fallback.')
++    if failed_collection_names:
++        raise RAGUnavailableError() from last_error
+ 
+     return merge_and_sort_query_results(results, k=k)
+ 
+@@ -1286,6 +1315,21 @@ RERANKING_CONFIG_KEYS = (
+ )
+ 
+ 
++def get_external_reranker(config):
++    """The external reranker these settings name, or None without a model."""
++    from open_webui.retrieval.models.external import ExternalReranker
++
++    model = (config['rag.reranking_model'] or '').strip()
++    if not model:
++        return None
++    return ExternalReranker(
++        url=(config['rag.external_reranker_url'] or '').strip(),
++        api_key=config['rag.external_reranker_api_key'],
++        model=model,
++        timeout=config['rag.external_reranker_timeout'],
++    )
++
++
+ async def get_app_reranking_function(app, user=None):
+     """The reranker for the stored settings, bound to user; None scores by embeddings instead.
+ 
+@@ -1301,19 +1345,7 @@ async def get_app_reranking_function(app, user=None):
+     url = (config['rag.external_reranker_url'] or '').strip()
+     rf = app.state.rf
+     if engine == 'external':
+-        from open_webui.retrieval.models.external import ExternalReranker
 -
-     bypass_embedding_and_retrieval = await Config.get('rag.bypass_embedding_and_retrieval')
-+    log.debug(
-+        'get_sources_from_items: item_count=%d query_count=%d full_context=%s',
-+        len(items),
-+        len(queries),
-+        full_context,
-+    )
-+    # Explicit full-context items pass once qualified; the global mode does not.
-+    require_safe_retrieval_mode(
-+        reranking_function,
-+        full_context=(await Config.get('rag.full_context')) is True,
-+        hybrid_search=hybrid_search is True,
-+        bypass_embedding_and_retrieval=bypass_embedding_and_retrieval is True,
-+    )
-     extracted_collections = []
-     query_results = []
+-        timeout = config['rag.external_reranker_timeout']
+-        rf = (
+-            ExternalReranker(
+-                url=url,
+-                api_key=config['rag.external_reranker_api_key'],
+-                model=model,
+-                timeout=int(timeout) if timeout else None,
+-            )
+-            if model
+-            else None
+-        )
++        rf = get_external_reranker(config)
+     elif engine == 'decisions':
+         from open_webui.retrieval.models.decisions import DecisionsReranker
+ 
+@@ -1332,7 +1364,23 @@ async def get_app_reranking_function(app, user=None):
+     reranking_function = get_reranking_function(engine, model, rf, config['rag.reranking_batch_size'])
+     if reranking_function is None:
+         return None
+-    return lambda query, documents: reranking_function(query, documents, user=user)
++
++    def rerank(query, documents):
++        return reranking_function(query, documents, user=user)
++
++    # Lets the gate check which reranker this is before any retrieval.
++    rerank.rag_identity = getattr(rf, 'rag_identity', None)
++    return rerank
++
++
++async def require_reranked_retrieval(reranking_function) -> None:
++    """Raise unless document retrieval would be scored by the qualified reranker."""
++    require_safe_retrieval_modes(await Config.get_many(*RAG_MODE_KEYS))
++    require_required_reranker(reranking_function)
++
++
++async def require_app_document_retrieval(app) -> None:
++    await require_reranked_retrieval(await get_app_reranking_function(app))
+ 
+ 
+ # UUIDs, SHA-256 digests, and prefixed variants thereof all fit [A-Za-z0-9_-].
+@@ -1450,31 +1498,109 @@ def is_full_text(content: str, config: dict) -> bool:
+     return 0 < len(content) <= threshold
+ 
+ 
+-async def get_sources_from_items(
+-    request,
+-    items,
+-    queries,
+-    embedding_function,
+-    k,
+-    reranking_function,
+-    k_reranker,
+-    r,
+-    hybrid_bm25_weight,
+-    hybrid_search,
+-    full_context=False,
+-    user: UserModel | None = None,
+-):
+-    log.debug('items: %s %s %s %s %s', items, queries, embedding_function, reranking_function, full_context)
++async def get_attached_items(files, chat_id: str | None) -> list[dict]:
++    """The items the user attached in this chat, in the order the request lists them.
+ 
+-    context_config = await Config.get_many(
+-        'rag.bypass_embedding_and_retrieval',
+-        'rag.full_context_char_threshold',
+-        'rag.full_text_threshold_type',
+-        'rag.tiktoken_encoding_name',
+-    )
+-    bypass_embedding_and_retrieval = context_config.get('rag.bypass_embedding_and_retrieval')
+-    extracted_collections = []
+-    query_results = []
++    Call this before folder, knowledge, and web search items join the request. An item that an earlier
++    request picked up from one of those does not count. For a saved chat, a file counts only when the
++    server's record of the chat holds it, as a file of the chat or in a stored user message; other chats
++    have no record.
++    """
++    attached = [
++        item
++        for item in files or []
++        if isinstance(item, dict) and item.get('type') != 'filesystem' and not item.get(PICKED_UP)
++    ]
++    if attached and is_saved_chat_id(chat_id):
++        async with get_async_db_context() as session:
++            result = await session.execute(select(ChatFile.file_id).filter_by(chat_id=chat_id))
++            recorded = set(result.scalars().all())
++            # A cloned, forked, or imported chat has its messages, and no rows of its own.
++            result = await session.execute(select(ChatMessage.files).filter_by(chat_id=chat_id, role='user'))
++            recorded.update(
++                item['id']
++                for stored in result.scalars().all()
++                for item in stored or []
++                if isinstance(item, dict)
++                and item.get('type', 'file') == 'file'
++                and isinstance(item.get('id'), str)
++                and not item.get(PICKED_UP)
++            )
++        attached = [item for item in attached if item.get('type', 'file') != 'file' or item.get('id') in recorded]
++    return attached
++
++
++async def get_attached_file_budget(request, metadata: dict | None) -> int:
++    """Tokens of attached files to send whole, from the number declared for the chat's model.
++
++    The number comes from the stored model or the default model parameters, never from the request's own.
++    """
++    declared = None
++    model_id = (metadata or {}).get('model_id')
++    if model_id:
++        model_info = await get_model_info(request, model_id)
++        params = model_info.params.model_dump() if model_info and model_info.params else {}
++        declared = params.get('compact_token_threshold')
++        if declared is None:
++            declared = (await Config.get('models.default_params') or {}).get('compact_token_threshold')
++    return whole_file_budget(declared, await Config.get('chat.context_compaction.token_threshold'))
++
++
++@cache
++def get_token_encoder(encoding_name: str):
++    """The tokenizer upstream counts with, or None when it can't be loaded, as on a host without its file."""
++    try:
++        encoding = tiktoken.get_encoding(encoding_name)
++    except Exception as e:
++        log.warning(
++            'Tokenizer %s is unavailable; counting attached files in bytes: %s', encoding_name, type(e).__name__
++        )
++        return None
++    return lambda content: encoding.encode(content, disallowed_special=TIKTOKEN_DISALLOWED_SPECIAL)
++
++
++async def get_whole_attachments(attachments, budget: int, user: UserModel | None) -> tuple[frozenset, frozenset]:
++    """Keys of the attached files and texts that go whole, and of the files with nothing to send or search."""
++    encoding_name = await Config.get('rag.tiktoken_encoding_name')
++    entries = []
++    empty = set()
++    for item in attachments or []:
++        key = attachment_key(item)
++        if key is None or key[0] not in ('file', 'text'):
++            continue
++        explicit = item.get('context') == 'full'
++        content = ((item.get('file') or {}).get('data') or {}).get('content') or ''
++        if key[0] == 'text':
++            if not item.get('file') and not item.get('collection_name'):
++                content = item.get('content') or ''
++        elif not (explicit and content):
++            # A file that fits is read from the server, never from the request.
++            file = await Files.get_file_by_id(key[1])
++            if not file or not user:
++                continue
++            if user.role != 'admin' and file.user_id != user.id and not await has_access_to_file(file.id, 'read', user):
++                continue
++            data = file.data or {}
++            content = data.get('content') or ''
++            if (
++                not content
++                and data.get('status') in (None, 'completed')
++                and not (file.meta or {}).get('collection_name')
++            ):
++                empty.add(key)
++        if not content:
++            # Only text goes whole, even for an item set to the whole document.
++            continue
++
++        def count(content=content):
++            return count_tokens(content, budget, get_token_encoder(encoding_name))
++
++        entries.append((key, await asyncio.to_thread(count), explicit))
++    return select_whole_files(entries, budget), frozenset(empty)
++
++
++async def expand_folder_items(items, user: UserModel | None) -> tuple[list[dict], set]:
++    """Add the files of every folder item; also return their (type, id) pairs."""
      folder_items = set()
-@@ -1689,6 +1723,8 @@ async def get_sources_from_items(
-                         embedding_function=embedding_function,
+     expanded_folders = set()
+ 
+@@ -1492,17 +1618,79 @@ async def get_sources_from_items(
+             files = await get_owner_accessible_folder_files(folder)
+             folder_items.update((entry.get('type'), entry.get('id')) for entry in files if isinstance(entry, dict))
+             items.extend(files)
++    return items, folder_items
++
++
++async def require_items_ready(
++    items, reranking_function, attachments, attached_file_budget: int, user: UserModel | None
++) -> tuple[frozenset, frozenset]:
++    """Refuse the whole request if the gate forbids any item; return what get_whole_attachments does.
++
++    items are already expanded. Attached notes, chats, and canvases are outside the gate.
++    """
++    attached_keys = {attachment_key(item) for item in attachments or []} - {None}
++    documents = [
++        item
++        for item in items
++        if item.get('type') != 'folder'
++        and not (item.get('type') in ('note', 'chat', 'canvas') and attachment_key(item) in attached_keys)
++    ]
++    if not documents:
++        return frozenset(), frozenset()
++    require_safe_retrieval_modes(await Config.get_many(*RAG_MODE_KEYS))
++    whole, empty = await get_whole_attachments(attachments, attached_file_budget, user)
++    if not ALLOW_WHOLE_FILES_WHILE_CLOSED or any(attachment_key(item) not in whole | empty for item in documents):
++        require_required_reranker(reranking_function)
++    return whole, empty
++
++
++async def get_sources_from_items(
++    request,
++    items,
++    queries,
++    embedding_function,
++    k,
++    reranking_function,
++    k_reranker,
++    r,
++    hybrid_bm25_weight,
++    hybrid_search,
++    full_context=False,
++    user: UserModel | None = None,
++    attachments=None,
++    attached_file_budget: int = 0,
++):
++    log.debug('items: %d queries: %d full_context: %s', len(items), len(queries), full_context)
++
++    items, folder_items = await expand_folder_items(items, user)
++    whole_attachments, empty_attachments = await require_items_ready(
++        items, reranking_function, attachments, attached_file_budget, user
++    )
++    # The gate refused this mode above, unless no item here is a document.
++    bypass_embedding_and_retrieval = False
++    extracted_collections = []
++    query_results = []
++    sent_whole = set()
+ 
+     for item in items:
+         query_result = None
+         collection_names = []
+ 
++        key = attachment_key(item)
++        if key in empty_attachments:
++            continue
++        goes_whole = key in whole_attachments
++        if goes_whole:
++            if key in sent_whole:
++                # The same file can also arrive through a folder or knowledge.
++                continue
++            sent_whole.add(key)
++
+         if item.get('type') == 'text':
+             # Raw Text
+             # Used during temporary chat file uploads or web page & youtube attachements
+ 
+-            content = (item.get('file') or {}).get('data', {}).get('content') or ''
+-            if item.get('context') == 'full' or await asyncio.to_thread(is_full_text, content, context_config):
++            if item.get('context') == 'full' or goes_whole:
+                 if item.get('file'):
+                     # if item has file data, use it
+                     query_result = {
+@@ -1689,7 +1877,7 @@ async def get_sources_from_items(
+                         )
+                     ):
+                         content = (file_object.data or {}).get('content') or '' if file_object else ''
+-                        if await asyncio.to_thread(is_full_text, content, context_config):
++                        if goes_whole:
+                             query_result = {
+                                 'documents': [[content]],
+                                 'metadatas': [
+@@ -1813,8 +2001,12 @@ async def get_sources_from_items(
                          k=k,
+                         user=user,
                      )
 +            except RAGUnavailableError:
 +                raise
              except Exception as e:
                  log.exception(e)
++                # A search that failed is not one that found nothing.
++                raise RAGUnavailableError() from e
  
-@@ -1818,34 +1854,34 @@ class RerankCompressor(BaseDocumentCompressor):
+             extracted_collections.extend(collection_names)
  
-         scores = None
-         if reranking:
+@@ -1933,46 +2125,28 @@ class RerankCompressor(BaseModel):
+     ) -> list[Document]:
+         if not documents:
+             return []
+-        reranking = self.reranking_function is not None
+-
+-        scores = None
+-        if reranking:
 -            scores = await asyncio.to_thread(self.reranking_function, query, documents)
-+            try:
-+                scores = await asyncio.to_thread(self.reranking_function, query, documents)
-+            except RAGUnavailableError:
-+                close_required_reranker()
-+                raise
-         else:
-             query_embedding = await self.embedding_function(query, RAG_EMBEDDING_QUERY_PREFIX)
-             doc_texts = [doc.page_content for doc in documents]
-             document_embedding = await self.embedding_function(doc_texts, RAG_EMBEDDING_CONTENT_PREFIX)
-             scores = cosine_similarity(query_embedding, document_embedding)
+-        else:
+-            query_embedding = await self.embedding_function(query, await Config.get('rag.embedding_query_prefix'))
+-            doc_texts = [doc.page_content for doc in documents]
+-            document_embedding = await self.embedding_function(
+-                doc_texts, await Config.get('rag.embedding_content_prefix')
++        require_required_reranker(self.reranking_function)
++        try:
++            scores = validate_rerank_scores(
++                await asyncio.to_thread(self.reranking_function, query, documents), len(documents)
+             )
+-            scores = cosine_similarity(query_embedding, document_embedding)
++        except RAGUnavailableError:
++            # Another reranker may have qualified during this call.
++            close_required_reranker(self.reranking_function.rag_identity)
++            raise
  
 -        if scores is not None:
 -            docs_with_scores = list(
@@ -261,11 +676,6 @@ index 055f750..dff18c1 100644
 -                    documents,
 -                    scores.tolist() if not isinstance(scores, list) else scores,
 -                )
-+        try:
-+            scores = validate_rerank_scores(scores, len(documents))
-+        except RAGUnavailableError:
-+            close_required_reranker()
-+            raise
 +        docs_with_scores = list(zip(documents, scores))
 +        if self.r_score:
 +            docs_with_scores = [(d, s) for d, s in docs_with_scores if s >= self.r_score]
@@ -295,93 +705,302 @@ index 055f750..dff18c1 100644
 -            return final_results
 -        else:
 -            log.warning('No valid scores found, check your reranking function. Returning original documents.')
--            return documents
+-            return [
+-                Document(
+-                    page_content=doc.page_content,
+-                    metadata={key: value for key, value in doc.metadata.items() if key != 'score'},
+-                )
+-                for doc in documents[: self.top_n]
+-            ]
 +            final_results.append(doc)
 +        return final_results
+diff --git a/backend/open_webui/routers/retrieval.py b/backend/open_webui/routers/retrieval.py
+index 3049af0..c677b68 100644
+--- a/backend/open_webui/routers/retrieval.py
++++ b/backend/open_webui/routers/retrieval.py
+@@ -67,6 +67,7 @@ from open_webui.models.users import UserModel, Users
+ # Document loaders
+ from open_webui.retrieval.loaders.base import Document
+ from open_webui.retrieval.loaders.youtube import YoutubeLoader, YoutubeTranscriptError
++from open_webui.retrieval.rag_gate import RAGUnavailableError, close_required_reranker
+ from open_webui.retrieval.splitters import (
+     MarkdownHeaderTextSplitter,
+     RecursiveCharacterTextSplitter,
+@@ -82,12 +83,14 @@ from open_webui.retrieval.utils import (
+     get_model_path,
+     RERANKING_CONFIG_KEYS,
+     get_app_reranking_function,
++    get_external_reranker,
+     is_media_content_type,
+     is_youtube_url,
+     query_collection,
+     query_collection_with_hybrid_search,
+     query_doc,
+     query_doc_with_hybrid_search,
++    require_app_document_retrieval,
+     resolve_collection_names,
+ )
+ from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
+@@ -234,7 +237,12 @@ def get_rf(
+ 
+ 
+ async def load_reranking_model(app, config: dict | None = None):
+-    """Load this instance's local reranking model; external rerankers need none."""
++    """Qualify the external reranker, or load this instance's local reranking model.
++
++    Raises RAGUnavailableError, with the gate closed, when a configured external reranker does not qualify.
++    """
++    # Whatever happens below, the earlier qualification no longer holds.
++    close_required_reranker()
+     if config is None:
+         config = await Config.get_many(*RERANKING_CONFIG_KEYS)
+ 
+@@ -257,6 +265,15 @@ async def load_reranking_model(app, config: dict | None = None):
+     ):
+         app.state.rf = await asyncio.to_thread(get_rf, (config['rag.reranking_model'] or '').strip())
+ 
++    if (
++        config['rag.reranking_engine'] == 'external'
++        and config['rag.enable_hybrid_search']
++        and not config['rag.bypass_embedding_and_retrieval']
++    ):
++        reranker = get_external_reranker(config)
++        if reranker is not None:
++            await asyncio.to_thread(reranker.qualify)
++
+ 
+ # API routes
+ 
+@@ -460,6 +477,16 @@ class SearchForm(BaseModel):
+     queries: list[str]
+ 
+ 
++@router.get('/health')
++async def get_rag_health(request: Request, user=Depends(get_verified_user)):
++    """Whether document retrieval is open: 200 when it is, 503 with the gate's detail when it is not."""
++    try:
++        await require_app_document_retrieval(request.app)
++    except RAGUnavailableError as e:
++        raise HTTPException(status_code=e.status_code, detail=str(e))
++    return {'status': 'qualified'}
++
++
+ @router.get('/embedding')
+ async def get_embedding_config(request: Request, user=Depends(get_admin_user)):
+     config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
+@@ -1095,8 +1122,12 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
+             )
+         except ToolSearchError as e:
+             raise HTTPException(400, str(e))
++    qualification_error = None
+     try:
+         await load_reranking_model(request.app, config)
++    except RAGUnavailableError as e:
++        # Save the settings, then report that document retrieval is closed.
++        qualification_error = e
+     except Exception as e:
+         log.error(f'Error loading reranking model: {e}')
+         updates['rag.enable_hybrid_search'] = False
+@@ -1113,6 +1144,8 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
+         config.update(updates)
+ 
+     await Config.upsert(updates)
++    if qualification_error is not None:
++        raise HTTPException(status_code=qualification_error.status_code, detail=str(qualification_error))
+ 
+     return {
+         'status': True,
+@@ -2881,6 +2914,10 @@ async def query_doc_handler(
+     await _validate_collection_access([form_data.collection_name], user)
+ 
+     try:
++        # hybrid=False asks for a search without the reranker.
++        if form_data.hybrid is False:
++            raise RAGUnavailableError()
++        await require_app_document_retrieval(request.app)
+         if config['rag.enable_hybrid_search'] and (form_data.hybrid is None or form_data.hybrid):
+             return await query_doc_with_hybrid_search(
+                 collection_name=form_data.collection_name,
+@@ -2914,6 +2951,8 @@ async def query_doc_handler(
+             )
+     except HTTPException:
+         raise
++    except RAGUnavailableError as e:
++        raise HTTPException(status_code=e.status_code, detail=str(e))
+     except Exception as e:
+         log.exception(e)
+         raise HTTPException(
+@@ -2943,6 +2982,10 @@ async def query_collection_handler(
+     await _validate_collection_access(form_data.collection_names, user)
+ 
+     try:
++        # hybrid=False asks for a search without the reranker.
++        if form_data.hybrid is False:
++            raise RAGUnavailableError()
++        await require_app_document_retrieval(request.app)
+         if config['rag.enable_hybrid_search'] and (form_data.hybrid is None or form_data.hybrid):
+             return await query_collection_with_hybrid_search(
+                 collection_names=form_data.collection_names,
+@@ -2979,6 +3022,8 @@ async def query_collection_handler(
+ 
+     except HTTPException:
+         raise
++    except RAGUnavailableError as e:
++        raise HTTPException(status_code=e.status_code, detail=str(e))
+     except Exception as e:
+         log.exception(e)
+         raise HTTPException(
+diff --git a/backend/open_webui/tools/builtin.py b/backend/open_webui/tools/builtin.py
+index a1d3b67..414dfd7 100644
+--- a/backend/open_webui/tools/builtin.py
++++ b/backend/open_webui/tools/builtin.py
+@@ -42,6 +42,7 @@ from open_webui.models.notes import (
+     matching_page,
+ )
+ from open_webui.models.users import UserModel, Users, UserSettings
++from open_webui.retrieval.rag_gate import RAGUnavailableError
+ from open_webui.retrieval.utils import filter_source_metadata, get_app_reranking_function, get_content_from_url
+ from open_webui.routers.images import (
+     CreateImageForm,
+@@ -3021,6 +3022,7 @@ async def query_chat_files(
+     __request__: Request = None,
+     __user__: dict = None,
+     __files__: list[dict] = None,
++    __metadata__: dict = None,
+ ) -> str:
+     """
+     Search files attached to the current chat using semantic/vector search.
+@@ -3049,7 +3051,7 @@ async def query_chat_files(
+                 count = None
+ 
+     try:
+-        from open_webui.retrieval.utils import get_sources_from_items
++        from open_webui.retrieval.utils import get_attached_file_budget, get_sources_from_items
+ 
+         attached_ids = set()
+         for item in __files__ or []:
+@@ -3103,8 +3105,12 @@ async def query_chat_files(
+             hybrid_search=rag_config.get('rag.enable_hybrid_search'),
+             full_context=full_context,
+             user=user_model,
++            attachments=(__metadata__ or {}).get('attached_items'),
++            attached_file_budget=await get_attached_file_budget(__request__, __metadata__),
+         )
+ 
++        # The count limits search results, not the files that go whole.
++        whole_files = []
+         chunks = []
+         for source in sources or []:
+             documents = source.get('document') or []
+@@ -3122,9 +3128,11 @@ async def query_chat_files(
+                 }
+                 if idx < len(distances):
+                     chunk['distance'] = distances[idx]
+-                chunks.append(chunk)
++                (chunks if distances else whole_files).append(chunk)
+ 
+-        return JSONCodec.dumps(chunks[:count], ensure_ascii=False)
++        return JSONCodec.dumps(whole_files + chunks[:count], ensure_ascii=False)
++    except RAGUnavailableError:
++        raise
+     except Exception as e:
+         log.exception(f'query_chat_files error: {e}')
+         return JSONCodec.dumps({'error': str(e)})
+@@ -3876,6 +3884,8 @@ async def query_knowledge_files(
+         chunks = chunks[:count]
+ 
+         return JSONCodec.dumps(chunks, ensure_ascii=False)
++    except RAGUnavailableError:
++        raise
+     except Exception as e:
+         log.exception(f'query_knowledge_files error: {e}')
+         return JSONCodec.dumps({'error': str(e)})
 diff --git a/backend/open_webui/utils/middleware.py b/backend/open_webui/utils/middleware.py
-index 8234604..886068c 100644
+index 550f3d6..8d685c4 100644
 --- a/backend/open_webui/utils/middleware.py
 +++ b/backend/open_webui/utils/middleware.py
-@@ -54,6 +54,10 @@ from open_webui.models.notes import Notes
- from open_webui.models.oauth_sessions import OAuthSessions
+@@ -52,7 +52,16 @@ from open_webui.models.config import Config
+ from open_webui.models.folders import Folders
+ from open_webui.models.models import Models
  from open_webui.models.users import UserModel, Users
- from open_webui.retrieval.utils import filter_source_metadata, get_sources_from_items
-+from open_webui.retrieval.rag_gate import (
-+    RAGUnavailableError,
-+    require_file_rag_ready,
+-from open_webui.retrieval.utils import filter_source_metadata, get_app_reranking_function, get_sources_from_items
++from open_webui.retrieval.rag_gate import RAGUnavailableError, incoming_keys, mark_picked_up
++from open_webui.retrieval.utils import (
++    expand_folder_items,
++    filter_source_metadata,
++    get_app_reranking_function,
++    get_attached_file_budget,
++    get_attached_items,
++    get_sources_from_items,
++    require_items_ready,
 +)
  from open_webui.routers.images import (
      CreateImageForm,
      EditImageForm,
-@@ -2057,6 +2061,29 @@ async def chat_completion_files_handler(
+@@ -1978,6 +1987,13 @@ async def chat_completion_files_handler(
+         if item.get('type') != 'filesystem' and item.get('id') not in media_file_ids
+     ]
+     if files:
++        attachments = body['metadata'].get('attached_items')
++        attached_file_budget = await get_attached_file_budget(request, body['metadata'])
++        reranking_function = await get_app_reranking_function(request.app, user)
++        # Refuse before query generation. Assembly checks again.
++        items, _ = await expand_folder_items(files, user)
++        await require_items_ready(items, reranking_function, attachments, attached_file_budget, user)
++
          # Check if all files are in full context mode
          all_full_context = all(item.get('context') == 'full' for item in files)
  
-+        rag_config = await Config.get_many(
-+            'rag.top_k',
-+            'rag.top_k_reranker',
-+            'rag.relevance_threshold',
-+            'rag.hybrid_bm25_weight',
-+            'rag.enable_hybrid_search',
-+            'rag.full_context',
-+            'rag.bypass_embedding_and_retrieval',
-+        )
-+        reranking_function = (
-+            (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
-+            if request.app.state.RERANKING_FUNCTION
-+            else None
-+        )
-+        # Refuse unavailable or no-rerank modes before query generation.
-+        require_file_rag_ready(
-+            files,
-+            reranking_function,
-+            full_context=rag_config.get('rag.full_context') is True,
-+            hybrid_search=rag_config.get('rag.enable_hybrid_search') is True,
-+            bypass_embedding_and_retrieval=(rag_config.get('rag.bypass_embedding_and_retrieval') is True),
-+        )
-+
-         queries = []
-         if not all_full_context:
-             try:
-@@ -2103,15 +2130,6 @@ async def chat_completion_files_handler(
-             queries = [get_last_user_message(body['messages']) or '']
- 
-         try:
--            # One batched SELECT instead of six sequential round trips.
--            rag_config = await Config.get_many(
--                'rag.top_k',
--                'rag.top_k_reranker',
--                'rag.relevance_threshold',
--                'rag.hybrid_bm25_weight',
--                'rag.enable_hybrid_search',
--                'rag.full_context',
--            )
-             # Directly await async get_sources_from_items (no thread needed - fully async now)
-             sources = await get_sources_from_items(
-                 request=request,
-@@ -2121,11 +2139,7 @@ async def chat_completion_files_handler(
+@@ -2047,16 +2063,19 @@ async def chat_completion_files_handler(
                      query, prefix=prefix, user=user
                  ),
                  k=rag_config.get('rag.top_k'),
--                reranking_function=(
--                    (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
--                    if request.app.state.RERANKING_FUNCTION
--                    else None
--                ),
+-                reranking_function=await get_app_reranking_function(request.app, user),
 +                reranking_function=reranking_function,
                  k_reranker=rag_config.get('rag.top_k_reranker'),
                  r=rag_config.get('rag.relevance_threshold'),
                  hybrid_bm25_weight=rag_config.get('rag.hybrid_bm25_weight'),
-@@ -2133,6 +2147,8 @@ async def chat_completion_files_handler(
+                 hybrid_search=rag_config.get('rag.enable_hybrid_search'),
                  full_context=all_full_context or rag_config.get('rag.full_context'),
                  user=user,
++                attachments=attachments,
++                attached_file_budget=attached_file_budget,
              )
-+        except RAGUnavailableError:
-+            raise
          except Exception as e:
              log.exception(e)
++            raise
  
-@@ -3210,8 +3226,28 @@ async def process_chat_payload(request, form_data, user, metadata, model):
+         log.debug('rag_contexts:sources: %s', sources)
+ 
+@@ -2682,6 +2701,19 @@ async def process_chat_payload(request, form_data, user, metadata, model):
+     events = []
+     sources = []
+ 
++    # Record what the user attached before folder, knowledge, and web search items join the list,
++    # which must be this request's own: the requests of a chat with several models share one.
++    form_data['files'] = list(form_data.get('files') or [])
++    request_keys = incoming_keys(form_data['files'])
++    metadata['attached_items'] = await get_attached_items(
++        [
++            item
++            for item in form_data['files']
++            if item.get('id') not in (metadata.get('media_file_ids') or [])
++        ],
++        metadata.get('chat_id'),
++    )
++
+     # Folder "Project" handling
+     # Check if the request has chat_id and is inside of a folder
+     # Uses lightweight column query — only fetches folder_id, not the full chat JSON blob
+@@ -3056,6 +3088,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
+ 
+     if files:
+         # files = [*files, *[{"type": "url", "url": url, "name": url} for url in urls]]
++        files = mark_picked_up(files, request_keys)
+         # Remove duplicate files based on their content
+         files = list({json.dumps(f, sort_keys=True): f for f in files}.values())
+ 
+@@ -3342,8 +3375,30 @@ async def process_chat_payload(request, form_data, user, metadata, model):
          try:
              form_data, flags = await chat_completion_files_handler(request, form_data, extra_params, user)
              sources.extend(flags.get('sources', []))
@@ -389,429 +1008,50 @@ index 8234604..886068c 100644
 +            raise
          except Exception as e:
              log.exception(e)
++            # Never answer without the files the user attached.
++            raise RAGUnavailableError() from e
 +    else:
-+        # With file context off, attachments reach the model only through
-+        # tools, so refuse the whole chat here while the gate is closed or a
-+        # global no-rerank mode is set, as the files handler does.
-+        attached_files = [item for item in (metadata.get('files') or []) if item.get('type') != 'filesystem']
-+        if attached_files:
-+            rag_config = await Config.get_many(
-+                'rag.enable_hybrid_search',
-+                'rag.full_context',
-+                'rag.bypass_embedding_and_retrieval',
++        # Here the files reach the model only through tools. Refuse the chat now if the gate forbids any of them.
++        items, _ = await expand_folder_items(
++            [
++                item
++                for item in metadata.get('files') or []
++                if item.get('type') != 'filesystem' and item.get('id') not in (metadata.get('media_file_ids') or [])
++            ],
++            user,
++        )
++        if items:
++            await require_items_ready(
++                items,
++                await get_app_reranking_function(request.app, user),
++                metadata['attached_items'],
++                await get_attached_file_budget(request, metadata),
++                user,
 +            )
-+            require_file_rag_ready(
-+                attached_files,
-+                request.app.state.RERANKING_FUNCTION,
-+                full_context=rag_config.get('rag.full_context') is True,
-+                hybrid_search=rag_config.get('rag.enable_hybrid_search') is True,
-+                bypass_embedding_and_retrieval=(rag_config.get('rag.bypass_embedding_and_retrieval') is True),
-+            )
  
-     # Save the pre-RAG message state so the native tool call loop can
-     # restore to the true original (before file-source injection) rather
-diff --git a/backend/open_webui/tools/builtin.py b/backend/open_webui/tools/builtin.py
-index d80884d..1a8e247 100644
---- a/backend/open_webui/tools/builtin.py
-+++ b/backend/open_webui/tools/builtin.py
-@@ -29,6 +29,11 @@ from open_webui.models.memories import Memories
- from open_webui.models.messages import Message, Messages
- from open_webui.models.notes import Notes
- from open_webui.models.users import UserModel
-+from open_webui.retrieval.rag_gate import (
-+    RAG_UNAVAILABLE_DETAIL,
-+    RAGUnavailableError,
-+    require_required_reranker,
-+)
- from open_webui.retrieval.utils import filter_source_metadata, get_content_from_url
- from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
- from open_webui.routers.images import (
-@@ -1131,6 +1136,7 @@ async def search_notes(
-     end_timestamp: Optional[int] = None,
-     __request__: Request = None,
-     __user__: dict = None,
-+    __model_knowledge__: Optional[list[dict]] = None,
- ) -> str:
-     """
-     Search the user's saved notes by title and content.
-@@ -1147,6 +1153,10 @@ async def search_notes(
-     if not __user__:
-         return JSONCodec.dumps({'error': 'User context not available'})
- 
-+    # While RAG is closed, notes attached as knowledge drop out of the results.
-+    knowledge_note_ids = _knowledge_note_ids(__model_knowledge__)
-+    hidden_note_ids = knowledge_note_ids if knowledge_note_ids and _rag_closed(__request__) else set()
-+
-     try:
-         user_id = __user__.get('id')
-         user_group_ids = [group.id for group in await Groups.get_groups_by_member_id(user_id)]
-@@ -1169,6 +1179,9 @@ async def search_notes(
- 
-         notes = []
-         for note in result.items:
-+            if note.id in hidden_note_ids:
-+                continue
-+
-             # Apply date filters (updated_at is in nanoseconds)
-             if start_ts and note.updated_at < start_ts:
-                 continue
-@@ -1225,6 +1238,7 @@ async def view_note(
-     note_id: str,
-     __request__: Request = None,
-     __user__: dict = None,
-+    __model_knowledge__: Optional[list[dict]] = None,
- ) -> str:
-     """
-     Get the full content of a note by its ID.
-@@ -1238,6 +1252,9 @@ async def view_note(
-     if not __user__:
-         return JSONCodec.dumps({'error': 'User context not available'})
- 
-+    if note_id in _knowledge_note_ids(__model_knowledge__) and _rag_closed(__request__):
-+        return _rag_unavailable_tool_error()
-+
-     try:
-         note = await Notes.get_note_by_id(note_id)
- 
-@@ -2326,6 +2343,35 @@ async def search_knowledge_files(
-         return JSONCodec.dumps({'error': str(e)})
- 
- 
-+def _rag_unavailable_tool_error() -> str:
-+    return JSONCodec.dumps(
-+        {
-+            'error': RAG_UNAVAILABLE_DETAIL,
-+            'status': RAGUnavailableError.status_code,
-+        }
-+    )
-+
-+
-+def _rag_closed(request: Request) -> bool:
-+    try:
-+        require_required_reranker(getattr(request.app.state, 'RERANKING_FUNCTION', None))
-+    except RAGUnavailableError:
-+        return True
-+    return False
-+
-+
-+def _knowledge_note_ids(model_knowledge: Optional[list[dict]]) -> set:
-+    """Notes attached as knowledge to the chat's model or folder.
-+
-+    Chat-attached notes are left out: while the gate is closed, process_chat_payload refuses their whole chat.
-+    """
-+    return {
-+        item.get('id')
-+        for item in model_knowledge or []
-+        if isinstance(item, dict) and item.get('type') == 'note' and item.get('source') != 'chat'
-+    }
-+
-+
- async def _get_accessible_chat_files(
-     files: Optional[list[dict]],
-     user: dict,
-@@ -2476,6 +2522,9 @@ async def grep_chat_files(
-     if not __user__:
-         return JSONCodec.dumps({'error': 'User context not available'})
- 
-+    if _rag_closed(__request__):
-+        return _rag_unavailable_tool_error()
-+
-     if not pattern or not pattern.strip():
-         return JSONCodec.dumps({'error': 'Pattern is required'})
- 
-@@ -2529,6 +2578,9 @@ async def query_chat_files(
-     if not __user__:
-         return JSONCodec.dumps({'error': 'User context not available'})
- 
-+    if _rag_closed(__request__):
-+        return _rag_unavailable_tool_error()
-+
-     if isinstance(file_id, str) and file_id.lower() in ('none', 'null', ''):
-         file_id = None
-     if isinstance(count, str):
-@@ -2621,6 +2673,8 @@ async def query_chat_files(
-                 chunks.append(chunk)
- 
-         return JSONCodec.dumps(chunks[:count], ensure_ascii=False)
-+    except RAGUnavailableError:
-+        return _rag_unavailable_tool_error()
-     except Exception as e:
-         log.exception(f'query_chat_files error: {e}')
-         return JSONCodec.dumps({'error': str(e)})
-@@ -2654,6 +2708,9 @@ async def grep_knowledge_files(
-     if not __user__:
-         return JSONCodec.dumps({'error': 'User context not available'})
- 
-+    if _rag_closed(__request__):
-+        return _rag_unavailable_tool_error()
-+
-     if not pattern or not pattern.strip():
-         return JSONCodec.dumps({'error': 'Pattern is required'})
- 
-@@ -2775,6 +2832,9 @@ async def view_file(
-     if not __user__:
-         return JSONCodec.dumps({'error': 'User context not available'})
- 
-+    if _rag_closed(__request__):
-+        return _rag_unavailable_tool_error()
-+
-     # Coerce parameters from LLM tool calls (may come as strings)
-     if isinstance(offset, str):
-         try:
-@@ -2887,6 +2947,9 @@ async def view_knowledge_file(
-     if not __user__:
-         return JSONCodec.dumps({'error': 'User context not available'})
- 
-+    if _rag_closed(__request__):
-+        return _rag_unavailable_tool_error()
-+
-     # Coerce parameters from LLM tool calls (may come as strings)
-     if isinstance(offset, str):
-         try:
-@@ -3172,6 +3235,9 @@ async def query_knowledge_files(
-     if not __user__:
-         return JSONCodec.dumps({'error': 'User context not available'})
- 
-+    if _rag_closed(__request__):
-+        return _rag_unavailable_tool_error()
-+
-     # Coerce parameters from LLM tool calls (may come as strings)
-     if isinstance(count, str):
-         try:
-@@ -3364,6 +3430,8 @@ async def query_knowledge_files(
-         chunks = chunks[:count]
- 
-         return JSONCodec.dumps(chunks, ensure_ascii=False)
-+    except RAGUnavailableError:
-+        return _rag_unavailable_tool_error()
-     except Exception as e:
-         log.exception(f'query_knowledge_files error: {e}')
-         return JSONCodec.dumps({'error': str(e)})
-diff --git a/backend/open_webui/routers/retrieval.py b/backend/open_webui/routers/retrieval.py
-index c36b0b8..da5bde4 100644
---- a/backend/open_webui/routers/retrieval.py
-+++ b/backend/open_webui/routers/retrieval.py
-@@ -82,6 +82,12 @@ from open_webui.retrieval.utils import (
-     query_doc,
-     query_doc_with_hybrid_search,
+     # Compaction summarizes the user's text without injected retrieval context.
+     metadata['base_user_prompt'] = get_last_user_message(form_data['messages'])
+diff --git a/backend/open_webui/utils/tools.py b/backend/open_webui/utils/tools.py
+index f32a06a..09fdf09 100644
+--- a/backend/open_webui/utils/tools.py
++++ b/backend/open_webui/utils/tools.py
+@@ -109,6 +109,8 @@ from open_webui.tools.builtin import (
+     manage_artifact,
+     write_todos,
  )
-+from open_webui.retrieval.rag_gate import (
-+    RAGUnavailableError,
-+    configure_required_reranker,
-+    require_required_reranker,
-+    require_safe_retrieval_mode,
-+)
- from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
- from open_webui.retrieval.vector.factory import get_vector_db_client
- from open_webui.retrieval.vector.utils import filter_metadata
-@@ -178,17 +184,22 @@ def get_rf(
-     auto_update: bool = RAG_RERANKING_MODEL_AUTO_UPDATE,
- ):
-     rf = None
--    # Convert timeout string to int or None (system default)
--    timeout_value = int(external_reranker_timeout) if external_reranker_timeout else None
-+    configure_required_reranker(engine == 'external' and bool(reranking_model))
-+    if isinstance(external_reranker_timeout, bool):
-+        timeout_value = external_reranker_timeout
-+    else:
-+        timeout_value = float(external_reranker_timeout) if external_reranker_timeout else None
-     if reranking_model and engine == 'external':
-         from open_webui.retrieval.models.external import ExternalReranker
- 
--        return ExternalReranker(
-+        rf = ExternalReranker(
-             url=external_reranker_url,
-             api_key=external_reranker_api_key,
-             model=reranking_model,
-             timeout=timeout_value,
-         )
-+        rf.qualify()
-+        return rf
-     if USE_SLIM:
-         return None
-     if reranking_model:
-@@ -251,6 +262,22 @@ def get_rf(
- 
- router = APIRouter()
- 
-+
-+@router.get('/health')
-+async def get_rag_health(
-+    request: Request,
-+    user=Depends(get_verified_user),
-+):
-+    """Authenticated readiness for the package-mandated RAG boundary."""
-+    try:
-+        require_required_reranker(request.app.state.RERANKING_FUNCTION)
-+    except RAGUnavailableError as e:
-+        raise HTTPException(
-+            status_code=RAGUnavailableError.status_code,
-+            detail=str(e),
-+        )
-+    return {'status': 'qualified'}
-+
- RETRIEVAL_CONFIG_KEYS = {
-     'ALLOWED_FILE_EXTENSIONS': 'rag.file.allowed_extensions',
-     'AZURE_AI_SEARCH_API_KEY': 'web.search.azure_ai_search_api_key',
-@@ -1231,6 +1258,10 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
-         config.RAG_RERANKING_MODEL = (
-             form_data.RAG_RERANKING_MODEL if form_data.RAG_RERANKING_MODEL is not None else config.RAG_RERANKING_MODEL
-         )
-+        configure_required_reranker(
-+            config.RAG_RERANKING_ENGINE == 'external'
-+            and bool(config.RAG_RERANKING_MODEL)
-+        )
- 
-         try:
-             if config.ENABLE_RAG_HYBRID_SEARCH and not config.BYPASS_EMBEDDING_AND_RETRIEVAL:
-@@ -1248,9 +1279,16 @@ async def update_rag_config(request: Request, form_data: ConfigForm, user=Depend
-                     request.app.state.rf,
-                     reranking_batch_size=config.RAG_RERANKING_BATCH_SIZE,
-                 )
-+        except RAGUnavailableError:
-+            raise
-         except Exception as e:
-             log.error(f'Error loading reranking model: {e}')
-             config.ENABLE_RAG_HYBRID_SEARCH = False
-+    except RAGUnavailableError as e:
-+        raise HTTPException(
-+            status_code=RAGUnavailableError.status_code,
-+            detail=str(e),
-+        )
-     except Exception as e:
-         log.exception(f'Problem updating reranking model: {e}')
-         raise HTTPException(
-@@ -3083,6 +3121,19 @@ async def query_doc_handler(
-     await _validate_collection_access([form_data.collection_name], user)
- 
-     try:
-+        reranking_function = (
-+            (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
-+            if request.app.state.RERANKING_FUNCTION
-+            else None
-+        )
-+        require_safe_retrieval_mode(
-+            reranking_function,
-+            hybrid_search=(
-+                config.ENABLE_RAG_HYBRID_SEARCH
-+                and (form_data.hybrid is None or form_data.hybrid)
-+            ),
-+            bypass_embedding_and_retrieval=config.BYPASS_EMBEDDING_AND_RETRIEVAL,
-+        )
-         if config.ENABLE_RAG_HYBRID_SEARCH and (form_data.hybrid is None or form_data.hybrid):
-             return await query_doc_with_hybrid_search(
-                 collection_name=form_data.collection_name,
-@@ -3092,11 +3143,7 @@ async def query_doc_handler(
-                     query, prefix=prefix, user=user
-                 ),
-                 k=form_data.k if form_data.k else config.TOP_K,
--                reranking_function=(
--                    (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
--                    if request.app.state.RERANKING_FUNCTION
--                    else None
--                ),
-+                reranking_function=reranking_function,
-                 k_reranker=form_data.k_reranker or config.TOP_K_RERANKER,
-                 r=(form_data.r if form_data.r else config.RELEVANCE_THRESHOLD),
-                 hybrid_bm25_weight=(
-@@ -3118,6 +3165,11 @@ async def query_doc_handler(
-                 k=form_data.k if form_data.k else config.TOP_K,
-                 user=user,
-             )
-+    except RAGUnavailableError as e:
-+        raise HTTPException(
-+            status_code=RAGUnavailableError.status_code,
-+            detail=str(e),
-+        )
-     except HTTPException:
-         raise
-     except Exception as e:
-@@ -3149,6 +3201,19 @@ async def query_collection_handler(
-     await _validate_collection_access(form_data.collection_names, user)
- 
-     try:
-+        reranking_function = (
-+            (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
-+            if request.app.state.RERANKING_FUNCTION
-+            else None
-+        )
-+        require_safe_retrieval_mode(
-+            reranking_function,
-+            hybrid_search=(
-+                config.ENABLE_RAG_HYBRID_SEARCH
-+                and (form_data.hybrid is None or form_data.hybrid)
-+            ),
-+            bypass_embedding_and_retrieval=config.BYPASS_EMBEDDING_AND_RETRIEVAL,
-+        )
-         if config.ENABLE_RAG_HYBRID_SEARCH and (form_data.hybrid is None or form_data.hybrid):
-             return await query_collection_with_hybrid_search(
-                 collection_names=form_data.collection_names,
-@@ -3157,11 +3222,7 @@ async def query_collection_handler(
-                     query, prefix=prefix, user=user
-                 ),
-                 k=form_data.k if form_data.k else config.TOP_K,
--                reranking_function=(
--                    (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
--                    if request.app.state.RERANKING_FUNCTION
--                    else None
--                ),
-+                reranking_function=reranking_function,
-                 k_reranker=form_data.k_reranker or config.TOP_K_RERANKER,
-                 r=(form_data.r if form_data.r else config.RELEVANCE_THRESHOLD),
-                 hybrid_bm25_weight=(
-@@ -3186,6 +3247,11 @@ async def query_collection_handler(
-                 k=form_data.k if form_data.k else config.TOP_K,
-             )
- 
-+    except RAGUnavailableError as e:
-+        raise HTTPException(
-+            status_code=RAGUnavailableError.status_code,
-+            detail=str(e),
-+        )
-     except HTTPException:
-         raise
-     except Exception as e:
-diff --git a/backend/open_webui/main.py b/backend/open_webui/main.py
-index e7c2915..b372e87 100644
---- a/backend/open_webui/main.py
-+++ b/backend/open_webui/main.py
-@@ -185,6 +185,10 @@ from open_webui.routers.retrieval import (
-     get_reranking_function,
-     get_rf,
- )
-+from open_webui.retrieval.rag_gate import (
-+    RAGUnavailableError,
-+    configure_required_reranker,
-+)
- from open_webui.socket.main import (
-     MODELS,
-     get_event_emitter,
-@@ -681,6 +685,10 @@ async def initialize_runtime_config(app: FastAPI):
-             'rag.external_reranker_api_key',
-             'rag.external_reranker_timeout',
-         )
-+        configure_required_reranker(
-+            rag_config.get('rag.reranking_engine') == 'external'
-+            and bool(rag_config.get('rag.reranking_model'))
-+        )
-         app.state.ef = get_ef(rag_config.get('rag.embedding_engine'), rag_config.get('rag.embedding_model'))
-         if rag_config.get('rag.enable_hybrid_search') and not rag_config.get('rag.bypass_embedding_and_retrieval'):
-             app.state.rf = get_rf(
-@@ -1717,7 +1725,16 @@ async def chat_completion(
-                 # a proper HTTP response; without this the function would
-                 # return None which FastAPI serializes as null.  #23924
-                 raise HTTPException(
--                    status_code=status.HTTP_400_BAD_REQUEST,
-+                    status_code=(
-+                        RAGUnavailableError.status_code
-+                        if isinstance(e, RAGUnavailableError)
-+                        else status.HTTP_400_BAD_REQUEST
-+                    ),
-+                    detail=error_detail,
-+                )
-+            if isinstance(e, RAGUnavailableError):
-+                raise HTTPException(
-+                    status_code=RAGUnavailableError.status_code,
-                     detail=error_detail,
-                 )
-         finally:
++from open_webui.retrieval.rag_gate import gate_builtin_tool
++from open_webui.retrieval.utils import require_app_document_retrieval
+ from open_webui.tools.visualizations import DEFAULT_VISUALIZATION_PROMPT_TEMPLATE
+ from open_webui.utils.access_control import get_permissions, has_access, has_connection_access
+ from open_webui.utils.access_control.files import has_access_to_file
+@@ -1152,8 +1154,9 @@ async def _build_builtin_tools(
+     tools_dict = {}
+     user = extra_params.get('__user__', {})
+     for func in dict.fromkeys(builtin_functions):
++        # Gate the function itself: later rebinding starts again from it.
+         callable = await get_async_tool_function_and_apply_extra_params(
+-            func,
++            gate_builtin_tool(func, partial(require_app_document_retrieval, request.app), model_knowledge),
+             {
+                 '__request__': request,
+                 '__user__': user,

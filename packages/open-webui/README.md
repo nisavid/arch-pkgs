@@ -1,7 +1,11 @@
 # open-webui
 
-Disposable Arch package candidate for Open WebUI 0.11.4-5 and the fresh household
+Disposable Arch package candidate for Open WebUI 0.14.3-2 and the fresh household
 native-RAG boundary.
+
+The recipe carries the 0.14.3
+sources, private Python lock, offline dependency closures, and patches
+0001–0017.
 
 This candidate is not approved for production activation or publication. A
 successful source verification or build is only a package gate;
@@ -13,8 +17,8 @@ remains in
 
 The [2026-10-26 administrator-bootstrap validation](../../docs/maintainers/open-webui-admin-bootstrap-validation-2026-10-26.md)
 records a successful offline build, whole-archive inspection, and full packaged
-application checks for this candidate. These scoped checks do not replace the
-integrated acceptance and promotion gates above.
+application checks for 0.11.4-4, not for this version. These scoped checks do
+not replace the integrated acceptance and promotion gates above.
 
 ## Packaged Boundary
 
@@ -23,17 +27,43 @@ integrated acceptance and promotion gates above.
   (`open-webui-tailnet.service`) for the tailnet-only production route, and
   Caddy for a possible later route through a local TLS terminator. Neither
   joins the Open WebUI data group.
-- The package builds the exact 0.11.4 source archive, seeds and verifies the 63
+- The package builds the exact 0.14.3 source archive, seeds and verifies the 61
   release-authored Pyodide files from the exact release wheel, runs `npm ci`
   from a verified npm cache, and installs a hash-locked private server
   closure. Both closure archives are immutable
   `makepkg` sources and both installers run in offline mode.
 - The ML and native scientific stack remains pacman-owned. The package verifies
-  that none of the 21 externalized provider distributions or their top-level
+  that none of the 20 externalized provider distributions or their top-level
   import roots appears in the installed private server closure under
   `/opt/open-webui/lib/python3.14/site-packages`. The bundled browser-side
   Pyodide wheels are a separate WebAssembly runtime, not server providers or a
   security boundary.
+- The package leaves out upstream's `datasets` dependency and replaces it with
+  nothing, so the local `transformers` text-to-speech engine is unavailable.
+  External text-to-speech engines are unaffected. `datasets` 4.0.0 needs
+  `multiprocess` below 0.70.17, which has no Python 3.14 build. Open WebUI
+  imports `datasets` only in `load_speech_pipeline`, which also downloads its
+  model and voices by Hugging Face name, and the packaged unit denies that
+  network access. The 0.11.4 package left `datasets` out too.
+- Qdrant is the only vector store. The package leaves out upstream's `chromadb`
+  and the 20 distributions that only `chromadb` needs. The launcher exits with
+  status 78 and a message unless `VECTOR_DB` is exactly `qdrant`, which the
+  packaged defaults set; upstream's own default is `chroma`.
+- The package uses no `orjson`, whether or not the system has one. A private
+  `sitecustomize` module makes `import orjson` raise a `ModuleNotFoundError` in
+  the service's Python processes, which import nothing from the service
+  account's user site-packages or working directory. The
+  administrator-commissioning and session-epoch helpers do the same for
+  themselves and run with the standard library only. Qdrant's client then
+  parses responses with `pydantic_core`.
+- The package does not support installing the Python requirements that a tool or
+  function names. Leave `ENABLE_PIP_INSTALL_FRONTMATTER_REQUIREMENTS` off, as
+  packaged.
+- The package leaves out the command-line programs that its private Python
+  distributions carry.
+- Programs that call tools, code actions in automations, and the sandbox for
+  custom tools are not supported. The package does not include the `monty`
+  program they need, and turning them on gives an error.
 - Native RAG uses the five Qdrant collections under `open-webui-rag-v1`, an
   external reranker, and hybrid search. The packaged defaults select the
   external reranker engine, a 30-second reranker timeout, and hybrid search,
@@ -51,52 +81,133 @@ integrated acceptance and promotion gates above.
   win over both environment files, so a later edit to a persistent setting in
   either file, or a package update, does not change it on an existing
   instance; change those in the admin UI, or start from a fresh data
-  directory. The zembed query and document prefixes are not persistent:
-  Open WebUI reads them from the environment at every start, so keep the
-  profile in place for the life of the instance, including across upgrades
-  and restores, and do not change the prefixes once documents are embedded.
+  directory. `RAG_EMBEDDING_QUERY_PREFIX` and `RAG_EMBEDDING_CONTENT_PREFIX`
+  are also persistent settings. The first start on a version that stores them,
+  including 0.14.3, copies both from the environment into the database; after
+  that, the stored values win, and later edits in the profile change nothing.
+  If that first start runs without the prefixes in the environment, the
+  database holds empty prefixes, and adding them to the profile later changes
+  nothing. An administrator must then set them in Open WebUI before anything
+  is embedded. View or change the prefixes in the admin settings under
+  Documents, in the Embedding section, under Advanced ("Query Prefix" and
+  "Content Prefix"); see [zembed Prefixes](#zembed-prefixes) for how to set
+  the zembed ones. Do not change the prefixes once documents are embedded.
+  Keep the profile in place for the life of the instance, including across
+  upgrades and restores. Open WebUI reads the embedding and reranking API keys
+  only from the environment, never from the database, and the profile is where
+  they are set; the same holds for `CORS_ALLOW_ORIGIN` when set there.
 - Open WebUI stores no secret for its model connections while the profile's
   `OPENAI_API_KEYS` is empty; a key set there becomes a persistent setting in
   its database. The package keeps the embedding and reranking API-key settings
-  out of persistent configuration and out of the document settings form.
+  (`EMBEDDING_OPENAI_API_KEY`, `EMBEDDING_OLLAMA_API_KEY`,
+  `EMBEDDING_AZURE_OPENAI_API_KEY`, and `EXTERNAL_RERANKER_API_KEY`; leave the
+  legacy `RAG_*` key names unset) out of persistent configuration, out of
+  configuration and retrieval API responses, and out of the document settings
+  form.
+- If an existing database holds any of these four settings in its `config`
+  table, copy each value to its variable above in
+  `/etc/open-webui/household.env` before the first start on this version,
+  because every start deletes the rows for these four settings from the
+  `config` table. If the profile uses a legacy `RAG_*` key name, move its value
+  to the new name. Then run `sudo systemctl restart open-webui.service`.
+- On a new instance, the packaged defaults give every model the text of the
+  files attached to a chat, through `DEFAULT_MODEL_METADATA`. An instance whose
+  database was first created without that setting keeps its stored value. There,
+  an administrator turns on "Preload files" in the admin settings, under
+  Models, Model Defaults, Model Capabilities, and saves. A model whose own
+  settings turn file context off gets tools for its files instead, and the gate
+  covers those tools. Context compaction is off in this package. If it is
+  turned on, such a model may need to be told again about a file from an
+  earlier message.
 - Qualification runs at service start and when an administrator saves the
-  document settings. After any runtime reranker fault, document RAG stays
-  closed (the authenticated `/api/v1/retrieval/health` probe returns 503)
-  until one of those requalifies it; once the provider is healthy again,
-  restart `open-webui.service`.
-- The gate covers knowledge-base content, anything attached to a model or folder
-  as knowledge, and chat attachments of any kind. For notes, it covers notes
-  attached as knowledge to the chat's model or the chat's folder. Personal data
-  outside it means only the notes, chats, and memories tools and features: a
-  note attached as knowledge only to a different model or folder, reached from
-  another chat, goes through those personal-notes features and stays outside
-  the gate. While the gate is closed, a chat with any attachment is refused
-  with the gate's 503 detail, even on a model whose file context capability is
-  off: a direct API request gets HTTP 503, and a browser chat, whose request
-  returns at once, shows the detail as the reply's error. The builtin
-  `query_*_files`, `grep_*_files`, `view_file`, and `view_knowledge_file`
-  tools, and `view_note` for a note attached as knowledge to the chat's model
-  or folder, return the same detail as a tool error before reading anything;
-  and `search_notes` omits those notes. Once it is qualified, explicitly
-  requested content is allowed whole, including full-context items and `text`,
-  `note`, `chat`, and `url` attachments, and search results are reranked. The
-  global full-context and embedding-and-retrieval bypass modes, and hybrid
-  search turned off, stay refused even when qualified: a chat with any
-  attachment is refused with the same 503 detail under any of them, whether
-  the model's file context capability is on or off.
-- When hybrid search fails for every collection with any other error, such as
-  a failed embedding or Qdrant search, the request fails with the same 503
-  detail instead of falling back to a vector search that skips the reranker.
+  document settings. If the reranker does not qualify on a save, the settings
+  are stored and the save answers with HTTP 503. After any runtime reranker
+  fault, document RAG stays closed (the authenticated
+  `/api/v1/retrieval/health` probe returns 503) until one of those requalifies
+  it; once the provider is healthy again, restart `open-webui.service`.
+- Passages that a document search returns reach a model only when the qualified
+  reranker scored them. A file that the user attaches to a chat is one the user
+  asked for, so it can go whole. The gate covers knowledge bases, folder
+  files, anything attached to a model or folder as knowledge, and the files,
+  text, and links attached to a chat. What it allows depends on its state:
+
+  | Gate | Attached files that fit | Attached files that do not fit | Folder, knowledge-base, and model-knowledge files | Document search routes, and tools that read documents |
+  | --- | --- | --- | --- | --- |
+  | Qualified | sent whole | searched and reranked | searched and reranked, unless set to the whole document | allowed; search results are reranked |
+  | Closed | sent whole, when every attached file fits | refused | refused | refused |
+  | A global mode is on | refused | refused | refused | refused |
+
+  The global modes are full context, the embedding-and-retrieval bypass, hybrid
+  search turned off, and a reranking engine other than `external`. They stay
+  refused even when the reranker is qualified. Any stored value of the first two
+  that is not empty, zero, or false counts as on. The tools that open a
+  document by name or match exact text (`view_file`, `grep_*_files`,
+  `kb_exec`, and `manage_artifact`) run only while the gate is qualified. The
+  reranker scores search results, so it does not score what these tools return.
+- A chat with a refused item is refused with the gate's 503 detail, whole, and
+  gets no answer from the model: a direct API request gets HTTP 503, and a
+  browser chat, whose request returns at once, shows the detail as the reply's
+  error. With Open WebUI's legacy function calling, a tool or image generation
+  may already have run before the refusal, and what it did stays done, such as
+  a result saved on a connected computer. A refused builtin tool returns the
+  same detail as a tool error before it reads anything. The gate wraps every
+  builtin tool where Open WebUI builds its tool list, which chats,
+  automations, and the MCP route share, and a builtin tool that the package
+  does not list is always refused. Ordinary chat works in every state.
+- Notes, chats, and canvases that a user attaches or reaches through their
+  tools stay outside the gate, and so do memories, images, and audio and video
+  that the model takes as they are. A note attached as knowledge to the chat's
+  model or folder is a document: while the gate is closed, `manage_note`
+  refuses it and `search_notes` leaves it out. In any other chat, that note is
+  a personal note.
+- Attached files fit while their running total, in the order of attachment, is
+  at most one third of the model's context-compaction token threshold
+  (`compact_token_threshold` in the model's parameters or in the default model
+  parameters, or else the global threshold, 80,000 by default). Each file goes
+  whole or is searched; none is cut. Attached text that does not fit and has no
+  stored collection cannot be searched: it goes whole while the gate is
+  qualified, and is refused while it is closed. An attached file with no text,
+  such as a video that the model cannot take, adds nothing to the chat and does
+  not cause a refusal. A file whose text could not be read is refused while the
+  gate is closed. A file switched to the whole document always goes whole, and
+  counts. The files that count as attached are the ones in the server's record
+  of a saved chat, or in the request of a temporary chat.
+  - Open WebUI does not measure the threshold: an administrator declares it.
+    Declare one for each model whose context window differs from 80,000 tokens,
+    above all for a smaller one. A call that names no model gets the global
+    threshold.
+  - The count uses the tokenizer that Open WebUI uses to split documents, so
+    for a model with another tokenizer it is an estimate. The package includes
+    the data for the default encoding, `cl100k_base`. For any other encoding, an
+    operator places its data in `/var/lib/open-webui/cache/tiktoken`, and until
+    then the service counts each UTF-8 byte as one token, so fewer files go
+    whole.
+  - Context compaction stays off. If it is turned on, Open WebUI caps the same
+    threshold at its own limit, and the gate does not.
+- In a coding-agent chat, the files you attached to the chat are copied whole
+  to the connected computer that the chat uses. Files that Open WebUI adds by
+  itself, from a folder, the model's knowledge, or a web search, are not
+  copied. Only your own files can be copied. If an attached file belongs to
+  someone else, or if you attached a knowledge base, folder, note, or another
+  chat, the turn stops with an error. If you attach a web page or a YouTube
+  link, the coding agent does not receive it, and no error says so. The copy
+  does not wait for the reranker, and the size limit for whole files does not
+  apply to it. The gate governs what leaves Open WebUI's document store. It
+  does not govern what is already on a connected computer, such as a file
+  uploaded straight to it, a file copied there earlier, or a tool result saved
+  there.
+- When a search of any collection fails, such as on a failed embedding, a
+  failed Qdrant search, or a failed prefetch of the collection for hybrid
+  search, the request fails with the same 503 detail instead of falling back
+  to a vector search without the reranker or treating the collection as empty.
   The gate stays qualified and the health probe stays 200, so the next request
-  retries; the journal records the cause. When hybrid search's prefetch of a
-  collection fails, the request also fails with the same 503 instead of
-  skipping that collection as empty, and the gate stays qualified; a
-  collection that the vector store reports missing is still skipped
-  ([#98](https://github.com/nisavid/arch-pkgs/issues/98)). In both cases, the
-  builtin `query_*_files` tools return the same detail as a tool error instead
-  of failing the chat.
+  retries; the journal records the cause. A collection that the vector store
+  reports missing is still skipped
+  ([#98](https://github.com/nisavid/arch-pkgs/issues/98)). The builtin
+  `query_*_files` tools return the detail as a tool error instead of failing
+  the chat.
 - When a search leaves no candidates to rerank, the reranker is not called and
-  the search returns nothing; the gate stays qualified. Nothing unreranked
+  the search returns nothing; the gate stays qualified. No unscored search result
   reaches chat, and closing the gate on an empty knowledge base would only
   cause an outage.
 - Before service start, an operator with Qdrant administrative authority must
@@ -110,11 +221,94 @@ integrated acceptance and promotion gates above.
   The root-only forward session epoch lives separately under
   `/var/lib/open-webui-session-epoch` and is outside application snapshots and
   rollback state.
+- `ENABLE_PLUGINS=true` is upstream's master switch for three settings.
+  `ENABLE_TOOL_SERVERS=true` turns on tool servers and machines;
+  `ENABLE_TOOLS=false` and `ENABLE_FUNCTIONS=false` turn off custom tools and
+  custom functions, including filters and actions.
+  Open WebUI reads all four from the environment at every start, not from its
+  database. The unit's network limit applies to the service's own connections
+  to tool servers and machines.
+- The packaged service does not support local machines. Use Tether, a machine
+  address, or SSH instead. `ENABLE_RUNTIMES=false` is set in the packaged
+  defaults.
+- Through its machine connection, a connected computer can call only Open
+  WebUI's tool endpoint, `/api/v1/mcp`, on a new instance. It acts there for the
+  person who is using it through Open WebUI, which gives it Open WebUI's
+  built-in tools and the MCP connections that person may use. Other tool
+  servers are available there only during a coding-agent turn whose chat has
+  them selected. Open Terminal's `owui tools` command works there; its other
+  `owui` commands, such as `owui files`, are refused (checked against Open
+  Terminal 0.19.4).
+
+  If several people use a computer that was added by address or over SSH, leave
+  the "Open WebUI Access" switch in that computer's settings off, which is the
+  default. The switch turns this machine connection on, and Open Terminal does
+  not isolate people who share a computer (see its own `SECURITY.md`).
+
+  A computer added by address or over SSH whose "Open WebUI Access" switch is
+  on has this access as the person whose chat or terminal it serves, whether or
+  not that person is signed in. The service opens the connection when a chat,
+  terminal, timer, or helper agent of theirs uses the computer, and keeps it
+  open. Signing out of Open WebUI does not end this access.
+
+  After a restart or a restore, the service opens the connection again the next
+  time the computer is used, if the connection is enabled and the switch is
+  still on in the database. After a restore, people sign in again before they
+  use a chat or terminal. A timer needs no sign-in when the connection does not
+  use Session authentication; when the connection uses it, a timer's call fails.
+
+  The endpoint limit covers requests that reach Open WebUI through the machine
+  connection. It does not cover the Tether app's own sign-in. Tether signs in as
+  the person and shows Open WebUI in its window, so that sign-in has nearly the
+  same access as the person has in a browser. Sign in to Tether with an ordinary
+  account, not an administrator's; nothing enforces that. The sign-in lasts up
+  to 90 days by default. Signing out in Tether while Open WebUI can be reached,
+  or changing the person's password, ends it. Turning Tether off in the admin
+  settings disconnects the computer within 15 seconds but does not end the
+  sign-in.
+
+  A computer linked with Tether has this machine-connection access the whole
+  time it is connected. It ends when the person unlinks the computer in Tether
+  and it disconnects. It also ends within 15 seconds after Tether's sign-in ends
+  (a restore ends it too), an administrator turns Tether off, or an
+  administrator removes an ordinary account's Tether permission.
+
+  Session authentication and cookie forwarding, on a tool server or machine
+  connection, give that server a credential that acts as the person using it.
+  Whoever runs the server can then act as that person in Open WebUI, beyond the
+  tools above, until the credential expires or is revoked. Only an administrator
+  can turn either on, and neither is on by default. Use them only for a server
+  that you trust with the account of everyone who uses it.
+
+  An instance whose database was first created without the endpoint-restriction
+  defaults keeps its stored values, so an administrator must set the limit
+  there. To set or change it, open Authentication in the admin settings and turn
+  on "API Keys", which shows the fields. Turn on "API Key Endpoint
+  Restrictions", enter `/api/v1/mcp` or other paths under "Allowed Endpoints",
+  turn "API Keys" off again, and save. The limit applies to requests through the
+  machine connection; API keys themselves stay refused whatever that switch
+  says.
+- The unit keeps `IPAddressDeny=any` and sets
+  `IPAddressAllow=localhost 100.64.0.0/10 fd7a:115c:a1e0::/48`: this computer's
+  loopback addresses and Tailscale's address ranges. Any computer on the tailnet
+  can therefore be a machine or a tool server without a change to the unit, and
+  a tool call can send document text to it. The rest of the network and the
+  internet stay closed. `100.64.0.0/10` is shared address space (RFC 6598), so
+  on a network that also uses it, the limit admits those computers too.
+- `ENABLE_LOCAL_WEB_FETCH=false` and `AIOHTTP_CLIENT_ALLOW_REDIRECTS=false` are
+  set in the packaged defaults, and Open WebUI reads both from the environment
+  at every start. A web link that is added to a chat or a knowledge base, or
+  opened by a model, is not fetched from a loopback, private, or tailnet
+  address, and redirects are not followed. For a YouTube link, the settings cover
+  only the link itself, not the requests of the library that loads the
+  transcript. The internet is closed to the service as well, so by default it
+  loads no web pages or transcripts.
 - Signup, API keys, server-side package installation, profile-image URL
-  forwarding, code execution/interpreter, automations, update checks, and
-  non-loopback IP egress are disabled by the packaged baseline. The household
-  profile also turns off the calendar, evaluation arena models, and retrieval
-  query generation.
+  forwarding, code execution/interpreter, automations, and update checks are
+  disabled by the packaged baseline. The household profile also turns off the
+  calendar and retrieval query generation.
+- Replies to shared chats are turned off, in team folders too; people can still
+  read and clone them.
 
 ## URL Collection Ownership
 
@@ -235,19 +429,22 @@ Both certificates must have an IP subjectAltName for `127.0.0.1`. The public
 certificate files and their parent directories must be root-owned and not
 writable by either service; the private keys are readable only by the server
 that owns them. A missing or malformed trust file, plaintext endpoint, hostname
-other than `127.0.0.1`, or unsafe Redis URL query prevents startup. This candidate
-does not support Qdrant gRPC, Redis cluster or Sentinel modes, or arbitrary
+other than `127.0.0.1`, credentials, a non-root path, or query in
+`QDRANT_URI`, or unsafe Redis URL query prevents startup. This candidate does
+not support Qdrant gRPC, Redis cluster or Sentinel modes, or arbitrary
 `WEBSOCKET_REDIS_OPTIONS`; leave those disabled or unset.
 
-`0009-authenticate-service-peers.patch` covers both Qdrant client constructors
-with explicit HTTPS, a CA-specific verifying SSL context, disabled environment
-proxies, and disabled redirects. The independent `open_webui_service_tls` module
+`0009-authenticate-service-peers.patch` covers both built-in Qdrant vector-store
+client constructors with explicit HTTPS, a CA-specific verifying SSL context,
+disabled environment proxies, and disabled redirects. The independent
+`open_webui_service_tls` module
 normalizes the credential-derived Redis URL with `ssl_cert_reqs=required`,
 `ssl_check_hostname=true`, and `ssl_ca_certs`, then provides the same URL to the
-sync and async Redis clients, Socket.IO, and the starsessions store. `0010-isolate-explicit-redis-trust.patch` makes the pinned redis-py 8.0.1
-sync and async clients load only the explicitly configured CA rather than adding
-it to ambient or system trust. Their upstream behavior remains unchanged when
-no explicit CA is supplied. The literal loopback IP and required IP SAN remain
+sync and async Redis clients, Socket.IO, and the starsessions store. `0010-isolate-explicit-redis-trust.patch` keeps the pinned redis-py 8.2.1
+sync and async clients trusting only the explicitly configured CA, without
+ambient or system authorities, including across reconnects and shared SSL
+contexts. Their upstream behavior remains unchanged when no explicit CA is
+supplied. The literal loopback IP and required IP SAN remain
 part of this package's transport policy; this is certificate-chain verification,
 not certificate fingerprint pinning.
 
@@ -286,12 +483,34 @@ double-quoted string that spans lines, which systemd reads with its newlines
 intact. `RAG_EMBEDDING_PREFIX_FIELD_NAME` stays unset, so Open WebUI sends no
 `input_type` request field.
 
-Open WebUI 0.11.4 joins a prefix directly to the text. Settings can only
+Open WebUI 0.14.3 joins a prefix directly to the text. Settings can only
 prefix, so the wrapper's closing `<|im_end|>` and newline are not sent. The
 zembed semantic canary in
 [Acceptance-deploy the Open WebUI household candidate set](https://github.com/nisavid/arch-pkgs/issues/89)
 decides whether this is enough. If it fails, the result is escalated for a
 decision; neither a formatting adapter nor threshold tuning replaces it.
+
+To set these two prefixes on an instance whose database already holds other
+or empty values, use the admin settings. An administrator can see and change
+the prefixes under Documents, in the Embedding section, under Advanced
+("Query Prefix" and "Content Prefix"). Those two form fields hold a single
+line. Text typed or pasted there loses its newlines. The zembed prefixes
+contain newlines, so they cannot be entered there, and editing a stored zembed
+prefix there removes its newlines. Saving the page without editing the two
+fields keeps the newlines intact.
+
+Instead, in the admin settings under Database, "Import Config" takes a JSON
+file that sets both prefixes with their newlines. A file with only these two
+keys changes only these two settings and takes effect without a restart:
+
+```json
+{
+  "rag.embedding_query_prefix": "<|im_start|>system\nquery<|im_end|>\n<|im_start|>user\n",
+  "rag.embedding_content_prefix": "<|im_start|>system\ndocument<|im_end|>\n<|im_start|>user\n"
+}
+```
+
+In JSON, each `\n` is a real newline.
 
 ## Session Epoch
 
@@ -301,28 +520,66 @@ Initialize epoch zero once before the first service start:
 sudo /usr/lib/open-webui/open-webui-session-epoch-ledger initialize
 ```
 
-Ordinary starts only read the current value. Before any whole-runtime restore,
-reserve the next value before touching Open WebUI, SQLite, Valkey, Qdrant, or
-credential state:
+Ordinary starts only read the current value. For a whole-runtime restore, stop
+the service and reserve the next epoch before you restore SQLite, Valkey,
+Qdrant, or credential state:
 
 ```bash
+sudo systemctl stop open-webui.service
 sudo /usr/lib/open-webui/open-webui-session-epoch-ledger reserve
 ```
+
+Restore everything, and then start the service. If the service ran before the
+restore was complete, stop it after the restore, reserve another epoch, and
+start it again. Without these steps, sessions from before the restore can stay
+valid.
 
 The restore receipt must bind the reserved epoch. A missing, malformed,
 non-forward, or reconstructed-without-complete-evidence ledger is a deployment
 failure; do not silently reset it.
 
+The epoch covers sign-in sessions, sign-ins waiting for a second factor, and
+second-factor reset tickets. A restore returns everything else in the database
+to its state at backup time, including passwords, second-factor settings,
+connections, and stored links such as channel webhooks, published calendar
+links, and automation webhooks. Afterward, check anything you had changed or
+removed since the backup.
+
+Apps are off by default, and this package was not checked with apps on. With
+apps on, the service reconnects after a restore to every app that was active
+when the backup was made.
+
+After a restore, a coding-agent conversation from before it cannot be resumed.
+The next message in that chat starts a new one, and approvals that were still
+pending are refused.
+
+A timer that was waiting or running when the backup was made can run after a
+restore once it is due, even if it has since run or been canceled.
+
+After a restore, issue a new reset ticket to anyone who was still waiting to
+use one.
+
+To reset someone's second factor, run `open-webui mfa reset` as the service's
+user, with the service's settings and credentials. Run it while the service is
+running, and not between reserving an epoch and starting the service again. The
+service accepts a reset ticket only from its own epoch, so a ticket made at
+another one must be replaced.
+
+API keys are refused even when the administrator setting that enables them is
+on.
+
 ## Closed-Route Administrator Commissioning
 
-The 0.11.4-4 candidate requires an administrator in the database before startup
-completes. An empty database, a restore without an administrator, or a failed
-bootstrap stops startup before the listener is ready, even when a tailnet route
-already exists. Ordinary account creation through password signup, trusted
-headers, LDAP, or OAuth also requires an existing administrator. Only the
-credential-driven startup path can create the initial administrator; it accepts
-that exception only for an empty users table. This invariant does not depend on
-a separate commissioning marker or on the persisted signup setting.
+The packaged service requires an unarchived administrator in the database before
+startup completes. An empty database, a database whose administrators are all
+archived, a restore without an unarchived administrator, or a failed bootstrap
+stops startup before the listener is ready, even when a tailnet route already
+exists. Ordinary account creation through password signup, trusted headers,
+LDAP, OAuth, SAML, or SCIM also requires an existing unarchived administrator.
+Only the credential-driven startup path can create the initial administrator; it
+accepts that exception only when the user table has no rows, including archived
+users. This invariant does not depend on a separate commissioning marker or on
+the persisted signup setting.
 
 The first start happens while no route is published: no tailnet serve
 configuration and no Caddy route. Complete [Tailnet Route](#tailnet-route)
@@ -337,19 +594,19 @@ identity is verified.
 
 The helper signs in over the Unix socket and verifies exactly one intended
 administrator before it changes anything. It then changes the password through
-the exact 0.11 API, proves the bootstrap password no longer works, proves the
-final password works, verifies the sole administrator again, and verifies
-signup is false. Since 0.11.1 a password change revokes every session issued
-in the same whole second, so the helper waits for the next second before it
-signs in with the final password. After it succeeds, consume and remove every bootstrap input
-and temporary drop-in, restart `open-webui.service` normally, repeat the
-postconditions, and only then publish the tailnet route
-([Tailnet Route](#tailnet-route) step 4).
+`/api/v1/auths/update/password`, verifies the bootstrap password is refused,
+verifies the final password works, verifies the sole administrator again, and
+verifies signup is false. The helper was written for 0.11 and still matches
+0.14.3 under the packaged defaults (`ENABLE_BEARER_SESSIONS=true`,
+`ENABLE_MFA=false`); its one-second wait after changing the password is a
+harmless holdover from 0.11's whole-second revocation. After it succeeds,
+consume and remove every bootstrap input and temporary drop-in, restart
+`open-webui.service` normally, repeat the postconditions, and only then publish
+the tailnet route ([Tailnet Route](#tailnet-route) step 4).
 
 The launcher clears inherited `WEBUI_ADMIN_EMAIL`, `WEBUI_ADMIN_NAME`, and
 `WEBUI_ADMIN_PASSWORD`; environment-file overrides cannot replace the protected
-credentials. A missing, empty, or partial bootstrap set cannot reopen remote
-first-user registration. Existing administrator accounts restart normally
+credentials. Existing unarchived administrator accounts restart normally
 without any bootstrap credentials.
 
 If startup reports that an administrator is required, stop the retry loop with
@@ -357,10 +614,10 @@ If startup reports that an administrator is required, stop the retry loop with
 a commissioned database, or repeat this commissioning procedure with a complete
 protected credential set for an intentionally new database. Then run
 `sudo systemctl start open-webui.service` and verify the administrator before
-publishing the route. Do not enable public signup as a recovery step. The
-existing sole-user role repair in a configured OAuth provider and SCIM's
-bearer-authorized provisioning are separate trusted workflows; this guard does
-not redefine those authorities.
+publishing the route. Do not enable public signup as a recovery step. SCIM user
+provisioning shares the same insertion path and therefore requires an existing
+unarchived administrator as well. The existing sole-user role repair in a
+configured OAuth or SAML provider stays a separate trusted workflow.
 
 ## Tailnet Route
 
@@ -595,55 +852,42 @@ turned off:
   headers from `127.0.0.1`, which any local process can forge. It is
   untested.
 
-## Qdrant Scroll Paging
+## Qdrant Filtered Search
 
-`0008-page-qdrant-scroll.patch` makes `query()` and `get()` in both Open WebUI
-Qdrant clients follow Qdrant's `next_page_offset`, asking for at most 1,000
-points per request.
+`0008-search-without-creating-indexes.patch` stops a filtered `search()` in the
+multitenancy Qdrant client (the package uses that mode) from asking Qdrant to
+create indexes first. It goes straight to the query, with the tenant condition
+and the caller's filter as before. Index creation along with a new collection
+stays, and unfiltered searches are unchanged.
 
-- **Stop conditions:** paging stops when Qdrant returns no next offset or a
-  positive caller `limit` is reached, and the last request asks only for the
-  remaining count. As guards, it also stops on an empty page or on the offset
-  it was just sent, logs a warning naming the collection, the reason and the
-  number of points read, and keeps the points already read. A caller `limit` of
-  0 or less makes `query()` return an empty result after the existing
-  collection check, without a scroll request (upstream sent the limit to
-  Qdrant, which rejects `limit=0`); a missing collection still returns `None`.
-- **Why:** upstream reads with a single scroll whose limit is
-  `NO_LIMIT = 999999999`, a "fetch everything" stand-in added in
-  [open-webui#6050](https://github.com/open-webui/open-webui/pull/6050) (2024).
-  Qdrant's strict mode is opt-in and off by default upstream; the packaged
-  Qdrant config enables it with `max_query_limit: 1000`, so Qdrant rejects
-  that request with HTTP 400. Uploads fail with that 400 during file
-  processing. From reading the code, the failing call is the hash-dedup check
-  once the shared collection exists. From reading the code (not reproduced):
-  hybrid search's full-collection prefetch hits the same 400, the error is
-  caught and logged, and retrieval returns no documents, with no error.
-- **Concurrent writes:** a paged read is not a point-in-time snapshot. Points
-  written during the read may or may not appear; every point present for the
-  whole read is returned exactly once. The prior single scroll was one atomic
-  read per shard.
-- **Page-size coupling:** `SCROLL_PAGE_SIZE` must stay at or below the
-  packaged Qdrant `max_query_limit` in
-  [`../qdrant/qdrant.config.yaml`](../qdrant/qdrant.config.yaml). Lowering
-  that limit requires lowering the page size in the same change.
-- **Out of scope:** `search()` top-k is unchanged. In the non-multitenancy
-  client, `search(limit=None)` still maps to `NO_LIMIT`; the household runs in
-  multitenancy mode and does not use that path.
-- **Drop condition:** drop 0008 only once an upstream Open WebUI release
-  pages Qdrant scroll reads with requests at or below the packaged Qdrant
-  `max_query_limit` (1000), and only after checking a strict-mode read of more
-  than 1,000 points against that release.
+- **Why:** Open WebUI added this index step after 0.11.4. The packaged runtime
+  token (`prw`, limited to the package's collections) may read and write points
+  but not create an index, even one that already exists, so Qdrant answers
+  HTTP 403 and the search fails. Without that step, filtered search works as it
+  did in 0.11.4, and the token stays as narrow as it is.
+- **Unindexed filtering:** these searches (memories in a folder, by
+  `metadata.folder_id`; the search for knowledge bases, by
+  `metadata.knowledge_base_id`) run without an index on those two fields unless
+  one exists. Without one, they need `unindexed_filtering_retrieve: true` in
+  Qdrant's strict mode, which is the packaged setting in
+  [`../qdrant/qdrant.config.yaml`](../qdrant/qdrant.config.yaml).
+- **Scroll paging:** paging is upstream's now. `query()` and `get()` read at
+  most `SCROLL_PAGE_SIZE` (1000) points per request, and that page size must
+  stay at or below the packaged `max_query_limit`; a test checks both. Lowering
+  that limit needs a smaller page size in the same change.
+- **Drop condition:** drop 0008 only once a filtered search in an upstream
+  Open WebUI release works with a token that may not create indexes, and only
+  after checking that against the release.
 
 ## Maintenance Baseline
 
 - `authoritative_reference`: same-lane AUR `open-webui` recipe at commit
-  `713042bd9585b692ce0ecd02e5e9482d4daee6c2` (0.11.3-1); no 0.11.4 recipe
-  exists in Arch, CachyOS, or the AUR
-- `advisory_references`: upstream `open-webui/open-webui` 0.11.4 PyPI source
+  `713042bd9585b692ce0ecd02e5e9482d4daee6c2` (0.11.3-1), last compared for
+  0.11.4; recipes for later versions have not been checked
+- `advisory_references`: upstream `open-webui/open-webui` 0.14.3 PyPI source
   archive and build metadata at tag commit
-  `8bd8b4fac5e059578ac0c74b3c18d11139f88b7d`, source SHA-256
-  `1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0`;
+  `dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5`, source SHA-256
+  `2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89`;
   the AUR 0.11.0-1 recipe at `6a65fb1cc4583d1ab9a1215a9cdf74054b36655b`,
   which differs from 0.11.3-1 only in its version strings;
   and repository issues
@@ -655,8 +899,18 @@ points per request.
     Psycopg requirements unchanged.
   - Externalize the accepted system ML/native providers and package the
     non-system application closure privately with exact hashes.
-  - Select `anyio==4.14.2` instead of upstream's locked 4.14.0 for
-    GHSA-82r6-8w77-94w6 ([Private Python closure](#private-python-closure)).
+  - Leave out `datasets`, and with it the local `transformers` text-to-speech
+    engine ([Packaged Boundary](#packaged-boundary)).
+  - Leave out `chromadb` and what only it needs, and keep a system `orjson` out
+    of the service ([Packaged Boundary](#packaged-boundary)).
+  - Leave out the private distributions' command-line programs, including
+    `monty` ([Packaged Boundary](#packaged-boundary)).
+  - Select fixed releases of ten private distributions instead of the
+    versions in upstream's `uv.lock`, each for a published advisory
+    ([Private Python closure](#private-python-closure)).
+  - Select newer releases of five frontend packages instead of the versions in
+    upstream's `package-lock.json`, each for a published advisory
+    ([Frontend package versions](#frontend-package-versions)).
   - Freeze the frontend build, Unix-socket-only service, external-reranker
     failure boundary, automatic credential delivery, and forward-only session
     epoch as package-owned source and service assets.
@@ -664,8 +918,9 @@ points per request.
     tailnet route, with the host's `127.0.0.1` and `::1` denied to it and log
     uploads off unless the operator opts in; its login and serve
     configuration stay runtime state.
-  - Page Qdrant scroll reads under the packaged strict-mode query limit
-    ([Qdrant Scroll Paging](#qdrant-scroll-paging)).
+  - Run filtered multitenancy searches without asking Qdrant to create indexes
+    first, so they work with the packaged runtime `prw` token
+    ([Qdrant Filtered Search](#qdrant-filtered-search)).
   - Authenticate the local Qdrant and Valkey peers with verified TLS before
     sending service credentials ([Service Peer Authentication](#service-peer-authentication)).
   - Keep the model provider and household choices out of the packaged
@@ -705,34 +960,57 @@ source correction does not advance those package or deployment gates.
 
 ### Private Python closure
 
-`open-webui-private-requirements.lock` is generated from the exact 0.11.4
+`open-webui-private-requirements.lock` is generated from the exact 0.14.3
 source archive, whose upstream `uv.lock` is SHA-256
-`f0c49cfa1936887c3447cb4c33cbbfdd2064aa0937140ec1c0520523efae5392`.
-The package-local constraints select the 200 audited release versions,
-including the `qdrant-client==1.18.0` optional backend and its
-`portalocker==3.2.0` dependency. The separate provider list removes the 21
-pacman-owned distributions. Resolution is fixed to CPython 3.14 on
+`e4856018f0286c06f32d1b79ea15708f86fad3746d22c0ea24df552bc432883a`.
+The package-local constraints select the 161 audited release versions,
+including the `qdrant-client==1.20.0` optional backend and its
+`portalocker==3.2.0` dependency. The separate provider list removes the 20
+pacman-owned distributions, and the verifier's `EXPECTED_OMITTED` removes
+`datasets`, which nothing provides. `EXPECTED_REMOVED` removes `chromadb` and
+the 20 distributions that upstream locks only for it. `typer`, `shellingham`,
+and `packaging` also come in only through `chromadb`, but the code that stays
+imports them, so `EXPECTED_RETAINED` keeps them. The verifier fails when a
+removed distribution is in the lock, or when upstream's lock no longer gives
+exactly these two sets. Resolution is fixed to CPython 3.14 on
 `x86_64-unknown-linux-gnu`, uv 0.12.5, and the recorded index cutoff,
-`2026-09-21T19:31:44Z`: the first whole second after PyPI recorded the 0.11.4
+`2026-12-18T17:27:25Z`: the first whole second after PyPI recorded the 0.14.3
 source archive upload. The lock therefore admits only index files that
 existed when upstream published the release.
 
-One version deliberately diverges from upstream's `uv.lock`: the constraints
-select `anyio==4.14.2`, where upstream locks 4.14.0. GHSA-82r6-8w77-94w6
-affects AnyIO through 4.14.1, and 4.14.2 is the patched release
-([#118](https://github.com/nisavid/arch-pkgs/issues/118)); PyPI published it
-before the index cutoff. The lock verifier records this in
-`EXPECTED_SECURITY_OVERRIDES` and accepts it only while upstream still locks
-4.14.0, so a release refresh must revisit it. The override covers the server
-closure only: the release wheel's browser-side Pyodide files still include
-upstream's `anyio-4.13.0` wheel. They run in the browser, and only when code
-execution or the code interpreter is enabled; the packaged defaults keep
-both off.
+Ten versions deliberately diverge from upstream's `uv.lock`, each for a
+published advisory:
+
+| Package | Upstream | Selected | Advisories, with the version that fixes each |
+| --- | --- | --- | --- |
+| `anyio` | 4.14.0 | 4.14.2 | GHSA-3w57-8xmc-8v26, GHSA-5p39-cfhj-2xmp, and GHSA-82r6-8w77-94w6 (4.14.2) |
+| `certifi` | 2026.6.17 | 2026.11.20 | GHSA-6q48-6c7w-9gw2 (2026.10.18) |
+| `h2` | 4.3.0 | 4.4.1 | GHSA-6hr6-w5qg-qmwg (4.4.1) |
+| `hpack` | 4.1.0 | 4.2.0 | GHSA-8v8h-hg4w-mvq2 (4.2.0) |
+| `mako` | 1.3.12 | 1.4.3 | GHSA-5639-2j2p-m4mx (1.4.2) |
+| `multidict` | 6.7.1 | 6.9.1 | GHSA-54p9-h82j-f925 (6.9.1) |
+| `opentelemetry-api` | 1.44.0 | 1.45.3 | GHSA-xcq7-p3pf-p88h (1.45.1) and GHSA-mf5v-w3w3-f6cg (1.45.2) |
+| `pyasn1` | 0.6.3 | 0.6.5 | GHSA-m4p7-r5rc-7g4j, GHSA-8ppf-4f7h-5ppj, and GHSA-hm4w-wwcw-mr6r (0.6.4); GHSA-2qm8-x737-gmw5, GHSA-9m75-vc3g-4x39, GHSA-fm9c-5rcf-2q5p, and GHSA-mm57-4v3p-rchx (0.6.5) |
+| `pypdf` | 6.21.4 | 7.2.0 | GHSA-vxwm-8m4v-3m2w (7.2.0) |
+| `urllib3` | 2.7.0 | 2.8.1 | GHSA-8988-9cw3-xx77, GHSA-gh4c-6fx4-qh6g, and GHSA-vxq7-64xx-v4gw (2.8.0) |
+
+PyPI published every selected version before the index cutoff. The lock
+verifier records each pair in `EXPECTED_SECURITY_OVERRIDES` and accepts it
+only while upstream still locks the version in the second column, so a release
+refresh must revisit it. The AnyIO decision is
+[#118](https://github.com/nisavid/arch-pkgs/issues/118). The overrides cover
+the server closure only. The release wheel's browser-side Pyodide files keep
+upstream's own copies of `anyio`, `certifi`, and `urllib3`.
+
+`tests/test_open_webui_pdf_loader.py` runs upstream's PDF loader on small PDFs
+and records where pypdf 7.2.0 returns different text from 6.21.4. CI runs it
+with the pinned pypdf and fails if a test skips. To test a built package, set
+`OPEN_WEBUI_PRIVATE_SITE` to its private site-packages directory.
 
 Regenerate and verify the lock from an exact downloaded source archive with:
 
 ```bash
-./generate-open-webui-private-lock.zsh ./open_webui-0.11.4.tar.gz
+./generate-open-webui-private-lock.zsh ./open_webui-0.14.3.tar.gz
 ```
 
 The generator verifies the source and upstream-lock digests, emits hashes for
@@ -740,20 +1018,57 @@ every selected distribution, and runs the package-local structural verifier
 before replacing the lock. Update the constraint/provider manifests and the
 bound constants deliberately when changing the release or provider boundary.
 
+### Frontend package versions
+
+Five frontend packages deliberately diverge from upstream's `package-lock.json`,
+each for a published advisory. `0013-select-frontend-releases.patch` changes only
+the npm manifest and lock:
+
+| Package | Upstream | Selected | Advisories, with the version that fixes each |
+| --- | --- | --- | --- |
+| `dompurify` | 3.4.17 | 3.5.0 | GHSA-qm7q-q8h9-jg8q (3.4.18) and GHSA-hrxw-jjj6-2g2j (3.5.0) |
+| `es-toolkit` | 1.47.0 | 1.53.1 | GHSA-mc5p-3gj7-h877 (1.53.1) |
+| `katex` | 0.16.47 | 0.18.2 | GHSA-238p-pmpm-9mq7 (0.18.2) |
+| `mammoth` | 1.12.0 | 1.12.3 | GHSA-fp33-4hh4-xjj5 (1.12.3) |
+| `xlsx` | 0.18.5 | 0.20.3 | GHSA-4r6h-8v6p-xvw6 (0.19.3) and GHSA-5pgg-2g8v-p4x9 (0.20.2) |
+
+`katex` 0.18.2 is outside the range that `mermaid` declares, so an npm override
+gives `mermaid` the same copy. SheetJS publishes `xlsx` after 0.18.5 only on its
+own site, not on the npm registry. OSV lists no fixed version for the two `xlsx`
+advisories, so a scanner may still name 0.20.3; the versions in the table are
+SheetJS's. `xlsx` 0.20.3 has no dependencies, so `adler-32`, `cfb`, `codepage`,
+`frac`, `ssf`, `wmf`, and `word`, which only 0.18.5 needed, leave the lock.
+
+A release refresh must revisit the patch. It stops applying when upstream changes
+one of these lock records.
+
 ### Offline dependency closures
 
 The recipe binds two versioned release assets as `noextract` sources:
 
-- `open-webui-npm-offline-closure-0.11.4.tar.zst` contains the 1,231 unique
-  registry tarballs required by the exact release lock. The tracked manifest
-  binds all 1,273 lock records to their SHA-512 integrity values and archive
+- `open-webui-npm-offline-closure-0.14.3.tar.zst` contains the 1,268 unique
+  tarballs required by the release lock with `0013` applied. All come from the npm
+  registry except `xlsx`: `npm-offline-closure.py` accepts that one tarball by its
+  exact URL and SHA-512 integrity, and refuses every other source. The tracked
+  manifest binds all 1,312 lock records to their integrity values and archive
   members. `prepare()` verifies the archive and seeds an isolated npm cache;
   the frontend build then runs `npm ci --offline`.
-- `open-webui-python-offline-closure-0.11.4-cp314-x86_64.tar.zst` contains the
-  200 wheels selected for CPython 3.14 on x86_64 Linux. Its embedded manifest
+- `open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst` contains the
+  161 wheels selected for CPython 3.14 on x86_64 Linux. Its embedded manifest
   binds every file to the private requirements lock. `prepare()` verifies safe
   members and exact identities before extraction; installation uses
   `uv --offline --no-index --require-hashes` against only that wheelhouse.
+
+The data of the default tokenizer, `cl100k_base.tiktoken`, is an ordinary
+checksummed source and is in neither archive. The package installs it read-only
+under `/usr/share/open-webui`, and `open-webui.tmpfiles` links it into the
+tokenizer cache. To check it in a built package, unpack the package and run this
+from the repository root; with the variable set, nothing is skipped:
+
+```bash
+OPEN_WEBUI_PRIVATE_SITE=<unpacked package>/opt/open-webui/lib/python3.14/site-packages \
+  python3 -m unittest tests.test_open_webui_tokenizer_data
+```
 
 The closure helpers are deterministic and reject extra, missing, unsafe, or
 digest-mismatched members. Regenerate candidate archives in disposable output
@@ -761,10 +1076,11 @@ directories, compare two independent outputs byte-for-byte, and publish only
 the reviewed bytes at the recipe's versioned build-input release:
 
 ```bash
+patch --fuzz=0 -d open_webui-0.14.3 -Np1 -i "$PWD/0013-select-frontend-releases.patch"
 python npm-offline-closure.py materialize \
-  --lock open_webui-0.11.4/package-lock.json \
+  --lock open_webui-0.14.3/package-lock.json \
   --manifest npm-offline-closure-manifest.json \
-  --archive open-webui-npm-offline-closure-0.11.4.tar.zst \
+  --archive open-webui-npm-offline-closure-0.14.3.tar.zst \
   --cache npm-download-cache
 
 python python-offline-closure.py materialize \
@@ -774,17 +1090,16 @@ python python-offline-closure.py archive \
   --lock open-webui-private-requirements.lock \
   --manifest python-closure/manifest.json \
   --wheelhouse python-closure/wheelhouse \
-  --output open-webui-python-offline-closure-0.11.4-cp314-x86_64.tar.zst
+  --output open-webui-python-offline-closure-0.14.3-cp314-x86_64.tar.zst
 ```
 
-The 0.11.4 archives were regenerated this way twice, in independent output
+The 0.14.3 archives were generated this way twice, in independent output
 directories with separate download caches, and both runs matched byte for
-byte. The AnyIO bump changed only the Python archive, which was regenerated
-the same way twice and again matched byte for byte. The recipe fetches the
-npm archive from its `open-webui-0.11.4-offline-closures-v1` build-input
-release. The Python archive has a release of its own, named after its lock:
-`open-webui-0.11.4-python-closure-` plus the first 8 hex characters of
-`open-webui-private-requirements.lock`'s sha256. A new lock gets a new
+byte. The recipe fetches the npm archive from its
+`open-webui-0.14.3-offline-closures-v2` build-input release; `-v1` holds the
+archive for upstream's unchanged lock. The Python archive has a release of its
+own, named after its lock: `open-webui-0.14.3-python-closure-` plus the first 8
+hex characters of `open-webui-private-requirements.lock`'s sha256. A new lock gets a new
 release, and an unchanged closure is never republished. If the closure's
 bytes ever change for the same lock, for example after a tooling or format
 change, publish them under a new release with a `-2` suffix rather than
@@ -819,18 +1134,27 @@ The receipt binds every archive member by path, type, mode, ownership, size,
 content digest, and link target while keeping the full 28,087-member listing
 out of the repository. The inspector rejects unsafe paths, ownership or modes,
 links, duplicate members, installer metadata, externalized server providers,
-and package-build residue.
+removed distributions, private command-line programs, and package-build
+residue.
 Python is used for this helper because the contract depends on structured tar
 metadata and canonical JSON; it never extracts or executes package payloads.
 
 The published v1 receipt binds the archived inspector's exact SHA-256. Keep
 those verifier bytes immutable at their versioned snapshot path. The maintained
 `inspect-open-webui-package.py` now emits
-`arch-pkgs.open-webui.package-inspection.v2`: it additionally requires
-`open_webui_service_tls.py` in the private Python site-packages directory. Use
-that maintained v2 inspector for the `0.11.4-4` candidate. A changed receipt
-contract requires a new schema; retain any previously bound helper at an
-immutable versioned path instead of rewriting its historical checkpoint.
+`arch-pkgs.open-webui.package-inspection.v3`. Version 2 added the requirement
+for `open_webui_service_tls.py` in the private Python site-packages directory.
+Version 3 also requires `sitecustomize.py` there and the tokenizer data at
+`/usr/share/open-webui/cl100k_base.tiktoken`, rejects the removed
+distributions, and lists them in `payload.removed_distributions_absent`. It
+also checks the two helpers' first lines, and rejects any other executable
+Python file, any executable file in the private site-packages directory whose
+name does not match `*.so` or `*.so.*`, a `bin` directory there, and anything
+at the path the launcher gives as `MONTY_BIN`. Use that maintained v3 inspector
+for the current candidate. The v2 inspector that the 0.11.4-4 validation record
+binds is kept at its own snapshot path. A changed receipt contract requires a
+new schema; retain any previously bound helper at an immutable versioned path
+instead of rewriting its historical checkpoint.
 
 That checkpoint does not make the package accepted: the
 integrated provider, restore, and rollback evidence of the one integrated trial

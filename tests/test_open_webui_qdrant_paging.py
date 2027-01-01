@@ -1,6 +1,7 @@
+"""Tests that Open WebUI's Qdrant clients page their reads within the packaged limit."""
+
 import hashlib
 import importlib.util
-import re
 import shutil
 import subprocess
 import sys
@@ -17,22 +18,20 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_DIR = REPO_ROOT / "packages" / "open-webui"
 FIXTURE_ROOT = REPO_ROOT / "tools" / "fixtures" / "open-webui-household"
 QDRANT_CONFIG = REPO_ROOT / "packages" / "qdrant" / "qdrant.config.yaml"
-PATCH_0008 = PACKAGE_DIR / "0008-page-qdrant-scroll.patch"
+PATCH_0008 = PACKAGE_DIR / "0008-search-without-creating-indexes.patch"
 
-OPEN_WEBUI_COMMIT = "8bd8b4fac5e059578ac0c74b3c18d11139f88b7d"
-OPEN_WEBUI_SDIST_SHA256 = (
-    "1f1a31668a0dee733953c29d6183d78dd78984e696aa8eb0f2083f5796497be0"
-)
 DBS = "backend/open_webui/retrieval/vector/dbs"
-# Exact bytes of the two clients in the pinned 0.11.4 sdist.
+# The sdist that the 0.14.3 copies below came from.
+SDIST_SHA256 = "2df31dbd115d0b9691114929a920a6848a2eb871fe22ad5311d862df54d44d89"
+# Exact bytes of the two clients in the pinned 0.14.3 sdist.
 PRISTINE_CLIENTS = {
     f"{DBS}/qdrant.py": (
-        FIXTURE_ROOT / "open-webui-0.11.4-pristine-qdrant.py",
-        "eee72a5402471f04ce0309fad3660dff2e45a7e9ef6de519c72d59d6fe425eed",
+        FIXTURE_ROOT / "open-webui-0.14.3-pristine-qdrant.py",
+        "6470623f4c439b9ade1885f3a889b2bf88855ea4194317c9e14aea73d1b056d5",
     ),
     f"{DBS}/qdrant_multitenancy.py": (
-        FIXTURE_ROOT / "open-webui-0.11.4-pristine-qdrant-multitenancy.py",
-        "afee2d19757088bd87db5719882897f516dbb16ed9cfed53dceb3b2711f58b8f",
+        FIXTURE_ROOT / "open-webui-0.14.3-pristine-qdrant-multitenancy.py",
+        "1f69ef41660a10cef723aef37c40df88dbeb0a2d97bd0316af973f48bae2f1ee",
     ),
 }
 STRICT_LIMIT = 1000
@@ -53,14 +52,15 @@ class ScrollFailed(Exception):
 
 
 def condition_matches(payload: dict, condition: tuple) -> bool:
-    """Evaluate an AnyModels FieldCondition(key, MatchValue(value)) on a payload."""
+    """Evaluate an AnyModels FieldCondition with MatchValue or MatchAny on a payload."""
     name, _, fields = condition
-    if name != "FieldCondition" or fields["match"][0] != "MatchValue":
+    if name != "FieldCondition" or fields["match"][0] not in ("MatchValue", "MatchAny"):
         raise ValueError(f"fake Qdrant cannot evaluate {condition!r}")
     value = payload
     for part in fields["key"].split("."):
         value = value.get(part) if isinstance(value, dict) else None
-    return value == fields["match"][2]["value"]
+    match, _, wanted = fields["match"]
+    return value in wanted["any"] if match == "MatchAny" else value == wanted["value"]
 
 
 def filter_matches(payload: dict, scroll_filter: tuple | None) -> bool:
@@ -93,14 +93,11 @@ class StrictScrollQdrant:
         self,
         ids: list[str],
         *,
-        repeat_offset_at: int | None = None,
-        empty_page_at: int | None = None,
         fail_on_call: int | None = None,
     ) -> None:
-        """Hold UUID-ID points, with optional misbehaving pages.
+        """Hold UUID-ID points of tenant file-abc with hash h.
 
-        Every point belongs to tenant file-abc and has hash h. The two page
-        overrides refer to positions in UUID order; fail_on_call is one-based.
+        fail_on_call is one-based.
         """
         self.points = sorted(
             (
@@ -120,12 +117,6 @@ class StrictScrollQdrant:
         self.filters = []
         self.offsets = []
         self.fail_on_call = fail_on_call
-        self.repeat_offset_at = (
-            self.points[repeat_offset_at].id if repeat_offset_at is not None else None
-        )
-        self.empty_page_at = (
-            self.points[empty_page_at].id if empty_page_at is not None else None
-        )
 
     def collection_exists(self, *args, **kwargs):
         return True
@@ -159,10 +150,6 @@ class StrictScrollQdrant:
         fetched = matching[start : start + limit + 1]
         page = fetched[:limit]
         next_offset = fetched[limit].id if len(fetched) > limit else None
-        if self.empty_page_at is not None and offset == self.empty_page_at:
-            return [], matching[start + 1].id
-        if self.repeat_offset_at is not None and offset == self.repeat_offset_at:
-            return page, offset
         return page, next_offset
 
 
@@ -215,7 +202,7 @@ def stub_modules() -> dict[str, types.ModuleType]:
             VectorDBBase=object,
             VectorItem=dict,
         ),
-        # 0.11.4 imports these for search() and inserts, which no test here calls.
+        # The clients import these for search() and inserts, which no test here calls.
         stub_module(
             "open_webui.retrieval.vector.utils",
             iter_filter_conditions=unexpected_call,
@@ -239,90 +226,58 @@ def load_client_module(name: str, path: Path):
     return module
 
 
-def patched_files(patch_text: str) -> set[str]:
-    return {
-        match.removeprefix("b/")
-        for match in re.findall(r"(?m)^\+\+\+ (\S+)", patch_text)
-    }
+def materialize_clients(root: Path, *, patched: bool = True) -> None:
+    """Write both upstream clients below root and, by default, apply patch 0008."""
+    for relative, (fixture, _) in PRISTINE_CLIENTS.items():
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(fixture, target)
+    if patched:
+        subprocess.run(
+            ["patch", "--batch", "--fuzz=0", "-Np1", "-i", str(PATCH_0008)],
+            cwd=root,
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
 
 
 class OpenWebUIQdrantPagingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp_dir = tempfile.TemporaryDirectory()
-        cls.source = Path(cls.temp_dir.name)
-        for relative, (fixture, _) in PRISTINE_CLIENTS.items():
-            target = cls.source / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(fixture, target)
-        cls.patch_result = subprocess.run(
-            ["patch", "--batch", "--fuzz=0", "-Np1", "-i", str(PATCH_0008)],
-            cwd=cls.source,
-            text=True,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        if cls.patch_result.returncode != 0:
-            return
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        source = Path(temporary.name)
+        materialize_clients(source)
         cls.qdrant = load_client_module(
-            "open_webui_patched_qdrant", cls.source / DBS / "qdrant.py"
+            "open_webui_packaged_qdrant", source / DBS / "qdrant.py"
         )
         cls.multitenancy = load_client_module(
-            "open_webui_patched_qdrant_multitenancy",
-            cls.source / DBS / "qdrant_multitenancy.py",
-        )
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.temp_dir.cleanup()
-
-    def assert_patch_applied(self):
-        self.assertEqual(
-            self.patch_result.returncode,
-            0,
-            self.patch_result.stderr + self.patch_result.stdout,
+            "open_webui_packaged_qdrant_multitenancy",
+            source / DBS / "qdrant_multitenancy.py",
         )
 
     def clients(self):
-        self.assert_patch_applied()
         for module in (self.qdrant, self.multitenancy):
             client = module.QdrantClient()
             yield module.__name__, client
 
-    def read_calls(self, client, query_limit: int | None = None):
-        calls = [
+    def read_calls(self, client):
+        return [
             ("get", lambda: client.get("file-abc")),
             ("query", lambda: client.query("file-abc", {"hash": "h"})),
         ]
-        if query_limit is not None:
-            calls.append(
-                (
-                    "query limit",
-                    lambda: client.query("file-abc", {"hash": "h"}, limit=query_limit),
-                )
-            )
-        return calls
-
-    def call_with_one_guard_warning(self, name: str, call, reason: str, count: int):
-        """Run call and check that it logs exactly one guard warning."""
-        scrolled = {
-            self.qdrant.__name__: "open-webui_file-abc",
-            self.multitenancy.__name__: "open-webui_files",
-        }[name]
-        with self.assertLogs(name, "WARNING") as logs:
-            result = call()
-        self.assertEqual(len(logs.records), 1, logs.output)
-        record = logs.records[0]
-        self.assertEqual(
-            (record.levelname, record.args), ("WARNING", (scrolled, reason, count))
-        )
-        self.assertNotIn("chunk", record.getMessage())  # no point payloads
-        return result
 
     def test_pristine_fixtures_are_the_pinned_upstream_bytes(self):
         for fixture, digest in PRISTINE_CLIENTS.values():
             self.assertEqual(hashlib.sha256(fixture.read_bytes()).hexdigest(), digest)
+        self.assertIn(
+            SDIST_SHA256,
+            (PACKAGE_DIR / "PKGBUILD").read_text(encoding="utf-8"),
+            "The recipe packages another Open WebUI release: refresh the Qdrant client"
+            " and vector utils copies from its sdist, then their digests.",
+        )
 
     def test_fake_rejects_invalid_requested_limits(self):
         client = StrictScrollQdrant()
@@ -332,26 +287,11 @@ class OpenWebUIQdrantPagingTests(unittest.TestCase):
                 client.scroll("file-abc", limit=limit)
         self.assertEqual(client.limits, [0, -1, 1001])
 
-    def test_patch_is_bound_to_pinned_source_and_applies_after_0001_to_0007(self):
-        patch_text = PATCH_0008.read_text(encoding="utf-8")
-        self.assertIn(OPEN_WEBUI_COMMIT, patch_text)
-        self.assertIn(OPEN_WEBUI_SDIST_SHA256, patch_text)
-        self.assert_patch_applied()
-        self.assertEqual(patched_files(patch_text), set(PRISTINE_CLIENTS))
-        # 0001-0007 never touch the Qdrant clients, so applying 0008 to the
-        # pristine files is the same as applying it after them.
-        for earlier in sorted(PACKAGE_DIR.glob("000[1-7]-*.patch")):
-            touched = patched_files(earlier.read_text(encoding="utf-8"))
-            self.assertFalse(
-                {path.removeprefix("backend/") for path in PRISTINE_CLIENTS}
-                & {path.removeprefix("backend/") for path in touched},
-                earlier.name,
-            )
-
     def test_page_size_stays_within_packaged_qdrant_query_limit(self):
-        self.assert_patch_applied()
         config = yaml.safe_load(QDRANT_CONFIG.read_text(encoding="utf-8"))
         configured = config["storage"]["collection"]["strict_mode"]["max_query_limit"]
+        # The fake refuses requests above STRICT_LIMIT, as the packaged Qdrant does.
+        self.assertEqual(STRICT_LIMIT, configured)
         for module in (self.qdrant, self.multitenancy):
             self.assertEqual(module.SCROLL_PAGE_SIZE, 1000)
             self.assertLessEqual(module.SCROLL_PAGE_SIZE, configured)
@@ -394,8 +334,6 @@ class OpenWebUIQdrantPagingTests(unittest.TestCase):
                 (4500, 3501, 3501, [1000, 1000, 1000, 501]),
                 (1001, 1001, 1001, [1000, 1]),
                 (0, 1000, 0, [1000]),
-                (2500, 0, 0, []),
-                (2500, -1, 0, []),
             ):
                 with self.subTest(client=name, count=count, limit=limit):
                     client.client.load(point_ids(count))
@@ -439,50 +377,7 @@ class OpenWebUIQdrantPagingTests(unittest.TestCase):
                     uuid.UUID(ids[1000]).int - uuid.UUID(ids[999]).int, 1
                 )
 
-    def test_scroll_stops_and_warns_when_qdrant_repeats_its_offset(self):
-        for name, client in self.clients():
-            for method, call in self.read_calls(client, query_limit=5000):
-                with self.subTest(client=name, method=method):
-                    # The second page reports offset 1000 again instead of 2000.
-                    client.client.load(point_ids(2500), repeat_offset_at=1000)
-                    result = self.call_with_one_guard_warning(
-                        name, call, "repeated offset", 2000
-                    )
-                    self.assertIsNotNone(result)
-                    self.assertEqual(
-                        result.ids,
-                        [[point.id for point in client.client.points[:2000]]],
-                    )
-                    self.assertEqual(client.client.limits, [1000, 1000])
-            with self.subTest(client=name, method="query reaching its limit"):
-                # Reaching the caller limit ends paging normally, without a warning.
-                client.client.load(point_ids(2500), repeat_offset_at=1000)
-                with self.assertNoLogs(name, "WARNING"):
-                    result = client.query("file-abc", {"hash": "h"}, limit=2000)
-                self.assertIsNotNone(result)
-                self.assertEqual(
-                    result.ids, [[point.id for point in client.client.points[:2000]]]
-                )
-                self.assertEqual(client.client.limits, [1000, 1000])
-
-    def test_scroll_stops_and_warns_on_empty_page_with_next_offset(self):
-        for name, client in self.clients():
-            for method, call in self.read_calls(client, query_limit=5000):
-                with self.subTest(client=name, method=method):
-                    # The third page is empty but still reports a next offset.
-                    client.client.load(point_ids(2500), empty_page_at=2000)
-                    result = self.call_with_one_guard_warning(
-                        name, call, "empty page", 2000
-                    )
-                    self.assertIsNotNone(result)
-                    self.assertEqual(
-                        result.ids,
-                        [[point.id for point in client.client.points[:2000]]],
-                    )
-                    self.assertEqual(client.client.limits, [1000, 1000, 1000])
-
-    def test_every_page_gets_the_filter_the_pristine_code_builds(self):
-        self.assert_patch_applied()
+    def test_every_page_gets_the_same_filter(self):
         hash_match = model(
             "FieldCondition", key="metadata.hash", match=model("MatchValue", value="h")
         )
