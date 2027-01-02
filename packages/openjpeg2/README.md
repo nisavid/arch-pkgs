@@ -31,6 +31,12 @@ Not carried: pull request 1616, still open upstream, because it refuses valid im
 repository build, whether or not that build has the fixes. Check the later build
 before accepting it.
 
+`pacman -Syuu` and `paru -Syuu` allow downgrades, so they put back the
+repository's older build, such as `2.5.4-1.1`. To prevent that, add `openjpeg2`
+to `IgnorePkg` in `/etc/pacman.conf`. Pacman then also skips newer versions,
+with a warning. When you see one, check the drop condition above, and remove the
+entry once it is met.
+
 ## HTML Docs
 
 This package leaves out the HTML API docs that Arch installs under
