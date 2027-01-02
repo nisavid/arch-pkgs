@@ -26,13 +26,21 @@ It installs the program as `/usr/lib/sequoia-sqv-openssl/sqv` and puts nothing i
   which also uses the OpenSSL backend.
 - `divergence_notes`: build with `crypto-openssl` instead of `crypto-nettle`;
   install the program under `/usr/lib/sequoia-sqv-openssl`, without the shell
-  completions and without the `sequoia` group; pin the commit and the locked
-  `sequoia-openpgp` version; accept only the key that signed this tag; fail if
-  upstream's post-quantum tests are skipped; use the license that upstream
-  declares, `LGPL-2.0-or-later`. The source isn't patched.
-- `update_notes`: update `_commit`, `_openpgp_version`, the signing key, and the
-  checksums together; regenerate `.SRCINFO`; let the package workflow build and
-  check the result. Give every rebuild a new `pkgrel`.
+  completions and without the `sequoia` group; install upstream's `LICENSE.txt`
+  and not its `README.md`; set `options=('!debug')`, so that no separate debug
+  package is built; pin the commit and the locked `sequoia-openpgp` version;
+  accept only the key that signed this tag; fail if upstream's post-quantum tests
+  are skipped; use the license that upstream declares, `LGPL-2.0-or-later`. The
+  source isn't patched.
+- `update_notes`: update `_commit`, `_openpgp_version`, the signing key, the
+  checksums, and the "Pinned Identity" table below together; regenerate
+  `.SRCINFO`; let the package workflow build and check the result. When Arch
+  moves to another OpenSSL major version, also update the two places in the
+  workflow that name version 4: `libcrypto.so=4-64` and `using OpenSSL 4.`.
+  The workflow can build the same version more than once, so a file is identified
+  by its SHA-256. A published file is never replaced: a new published build gets a
+  new `pkgrel`. Retire the package when Arch ships an `sqv` that checks
+  ML-DSA-65+Ed25519 signatures.
 
 ## Pinned Identity
 

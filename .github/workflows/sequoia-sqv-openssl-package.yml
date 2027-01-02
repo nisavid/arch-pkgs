@@ -128,7 +128,7 @@ jobs:
             PKGDEST="${RUNNER_TEMP}/sequoia-sqv-openssl/package" \
             bash -euo pipefail -c '
               cd "$1"
-              makepkg --cleanbuild --noconfirm 2>&1 | tee "$2/build.log"
+              makepkg --cleanbuild --check --noconfirm 2>&1 | tee "$2/build.log"
               cd "${PKGDEST}"
               packages=(*.pkg.tar.zst)
               (( ${#packages[@]} == 1 ))
