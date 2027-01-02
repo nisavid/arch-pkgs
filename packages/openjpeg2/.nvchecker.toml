@@ -1,0 +1,4 @@
+[openjpeg2]
+source = "git"
+git = "https://github.com/uclouvain/openjpeg.git"
+prefix = "v"

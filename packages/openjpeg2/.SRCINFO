@@ -1,0 +1,25 @@
+pkgbase = openjpeg2
+	pkgdesc = An open source JPEG 2000 codec, version 2.5.4
+	pkgver = 2.5.4
+	pkgrel = 1.2
+	url = https://github.com/uclouvain/openjpeg
+	arch = x86_64
+	license = BSD-2-Clause
+	license = MIT
+	makedepends = cmake
+	depends = libpng
+	depends = libtiff
+	depends = lcms2
+	depends = glibc
+	source = openjpeg2-2.5.4.tar.gz::https://github.com/uclouvain/openjpeg/archive/v2.5.4.tar.gz
+	source = 0001-91d08b11-j2k-check-tile-part-index.patch
+	source = 0002-839936aa-pi-check-include-size.patch
+	source = 0003-5267c2a2-dwt-skip-empty-rows.patch
+	source = 0004-843b78e2-dwt-skip-levels-without-rows.patch
+	sha256sums = a695fbe19c0165f295a8531b1e4e855cd94d0875d2f88ec4b61080677e27188a
+	sha256sums = 233bf4c149d7740dd802c36c3e78e80352454b27d5579c1a4ef3260c2f4e90a1
+	sha256sums = 11629189432e52a0325b047ad0b8aa396434d0088ff8f545039121751b88f0fc
+	sha256sums = e2de9645c035890834b26a9db71764ffe1cb4022de7c83710fc1ce52b28406e3
+	sha256sums = f089907e38c07390becf5e0de7181f5e9651bbefc051236c0922b2d6d8b9d332
+
+pkgname = openjpeg2
