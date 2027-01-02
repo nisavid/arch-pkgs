@@ -1,8 +1,9 @@
 # openjpeg2
 
 Arch's `openjpeg2` 2.5.4 with four upstream changes that no OpenJPEG release
-contains. It replaces the repository package: same library name, exported
-symbols, and tools.
+contains. It replaces the repository package. Its library name, exported
+symbols, and tools match those of `2.5.4-1.1`, CachyOS's rebuild of 2.5.4; it
+wasn't compared with Arch's own build.
 
 ## The Carried Changes
 
