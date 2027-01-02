@@ -1,0 +1,83 @@
+# Maintainer: Ivan D Vasin <ivan@nisavid.io>
+# Based on Arch's sequoia-sqv recipe:
+# Maintainer: Levente Polyak <anthraxx[at]archlinux[dot]org>
+
+pkgname=sequoia-sqv-openssl
+pkgver=1.6.0
+pkgrel=1
+pkgdesc='Simple OpenPGP signature verification program, built with the OpenSSL backend'
+url='https://sequoia-pgp.org/'
+arch=('x86_64')
+license=('LGPL-2.0-or-later')
+depends=(
+  'glibc'
+  'libcrypto.so'
+  'libgcc'
+  'openssl'
+)
+makedepends=(
+  'cargo'
+  'clang'
+  'git'
+)
+options=('!debug')
+source=("git+https://gitlab.com/sequoia-pgp/sequoia-sqv.git#tag=v${pkgver}?signed")
+sha512sums=('38576fa335fcd2e07e66fbf5f54a9c5f37b49c7453f94c0d94278b39105a0d5829ce1bf84d2af5bef3a4e50321833121464265c87d7e521e83d233dad9d079c1')
+b2sums=('6da8eda8091a046be4af15db1598b693afd5fe42732ec8d215ae155492f7cd83989d6a45970238ca9bb56f9de6749f547b2726ae6f0eb2239b2eff000d24b21d')
+validpgpkeys=('8F17777118A33DDA9BA48E62AACB3243630052D9') # Neal H. Walfield <neal@sequoia-pgp.org>
+
+_commit='0bc2624d4871e4f23725c5fede7d1b177220e170'
+_openpgp_version='2.6.0'
+_cargo_features=(--no-default-features --features crypto-openssl)
+
+prepare() {
+  cd sequoia-sqv
+
+  local commit openpgp_version
+  commit="$(git rev-parse --verify HEAD)"
+  if [[ "${commit}" != "${_commit}" ]]; then
+    printf 'v%s is commit %s, expected %s\n' "${pkgver}" "${commit}" "${_commit}" >&2
+    return 1
+  fi
+
+  openpgp_version="$(awk -F '"' '
+    $1 == "name = " { name = $2 }
+    $1 == "version = " && name == "sequoia-openpgp" { print $2 }
+  ' Cargo.lock)"
+  if [[ "${openpgp_version}" != "${_openpgp_version}" ]]; then
+    printf 'Cargo.lock has sequoia-openpgp %s, expected %s\n' \
+      "${openpgp_version:-none}" "${_openpgp_version}" >&2
+    return 1
+  fi
+
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd sequoia-sqv
+  export OPENSSL_NO_VENDOR=1
+  cargo build --frozen --release "${_cargo_features[@]}"
+}
+
+check() {
+  cd sequoia-sqv
+  export OPENSSL_NO_VENDOR=1
+  set -o pipefail
+
+  local log="${srcdir}/cargo-test.log"
+  cargo test --frozen "${_cargo_features[@]}" -- --nocapture 2>&1 | tee "${log}"
+
+  # Upstream's post-quantum tests pass without testing anything when the
+  # backend doesn't support the algorithm.
+  grep -Fq 'detached_pqc_mldsa65_signature' "${log}"
+  if grep -F 'is not supported, skipping' "${log}"; then
+    printf 'The OpenSSL backend skipped a post-quantum test\n' >&2
+    return 1
+  fi
+}
+
+package() {
+  cd sequoia-sqv
+  install -Dm755 target/release/sqv -t "${pkgdir}/usr/lib/${pkgname}"
+  install -Dm644 LICENSE.txt -t "${pkgdir}/usr/share/licenses/${pkgname}"
+}

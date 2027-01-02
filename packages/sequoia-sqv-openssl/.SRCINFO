@@ -1,0 +1,21 @@
+pkgbase = sequoia-sqv-openssl
+	pkgdesc = Simple OpenPGP signature verification program, built with the OpenSSL backend
+	pkgver = 1.6.0
+	pkgrel = 1
+	url = https://sequoia-pgp.org/
+	arch = x86_64
+	license = LGPL-2.0-or-later
+	makedepends = cargo
+	makedepends = clang
+	makedepends = git
+	depends = glibc
+	depends = libcrypto.so
+	depends = libgcc
+	depends = openssl
+	options = !debug
+	source = git+https://gitlab.com/sequoia-pgp/sequoia-sqv.git#tag=v1.6.0?signed
+	validpgpkeys = 8F17777118A33DDA9BA48E62AACB3243630052D9
+	sha512sums = 38576fa335fcd2e07e66fbf5f54a9c5f37b49c7453f94c0d94278b39105a0d5829ce1bf84d2af5bef3a4e50321833121464265c87d7e521e83d233dad9d079c1
+	b2sums = 6da8eda8091a046be4af15db1598b693afd5fe42732ec8d215ae155492f7cd83989d6a45970238ca9bb56f9de6749f547b2726ae6f0eb2239b2eff000d24b21d
+
+pkgname = sequoia-sqv-openssl

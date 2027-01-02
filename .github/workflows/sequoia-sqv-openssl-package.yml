@@ -1,0 +1,293 @@
+name: sequoia-sqv-openssl Package
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/sequoia-sqv-openssl-package.yml"
+      - "packages/sequoia-sqv-openssl/**"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/sequoia-sqv-openssl-package.yml"
+      - "packages/sequoia-sqv-openssl/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: sequoia-sqv-openssl package build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install build and test tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            if pacman -Syyu --noconfirm --needed \
+              clang git openssl rust sequoia-sq sequoia-sqv; then
+              break
+            fi
+            if [[ "${attempt}" == 4 ]]; then
+              exit 1
+            fi
+            sleep "$((attempt * 15))"
+          done
+
+      # Build a pull request's own head, so that the recorded source commit is
+      # one that stays on GitHub.
+      - name: Check out repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Prepare unprivileged build
+        shell: bash
+        run: |
+          set -euo pipefail
+          useradd --create-home --shell /bin/bash builder
+          chown -R builder:builder "${GITHUB_WORKSPACE}"
+          install -d -o builder -g builder \
+            "${RUNNER_TEMP}/sequoia-sqv-openssl" \
+            "${RUNNER_TEMP}/sequoia-sqv-openssl/build-info" \
+            "${RUNNER_TEMP}/sequoia-sqv-openssl/package"
+
+      - name: Record the recipe and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          runuser -u builder -- env HOME=/home/builder \
+            bash -euo pipefail -c '
+              cd "$1"
+              git rev-parse HEAD >"$2/source-commit.txt"
+              git rev-parse HEAD:packages/sequoia-sqv-openssl >"$2/package-tree.txt"
+              pacman -Q >"$2/toolchain.txt"
+              sha256sum PKGBUILD .SRCINFO >"$2/recipe-sha256.txt"
+              makepkg --printsrcinfo >"$2/generated.SRCINFO"
+              diff -u .SRCINFO "$2/generated.SRCINFO" 2>&1 \
+                | tee "$2/srcinfo-comparison.log"
+            ' bash "${GITHUB_WORKSPACE}/packages/sequoia-sqv-openssl" \
+            "${RUNNER_TEMP}/sequoia-sqv-openssl/build-info"
+
+      # The keyserver isn't trusted: makepkg accepts only a signature from a key
+      # whose full fingerprint is in the recipe.
+      - name: Import the tag signing key
+        shell: bash
+        run: |
+          set -euo pipefail
+          runuser -u builder -- env HOME=/home/builder \
+            bash -euo pipefail -c '
+              cd "$1"
+              mapfile -t fingerprints < <(
+                awk "\$1 == \"validpgpkeys\" { print \$3 }" .SRCINFO
+              )
+              (( ${#fingerprints[@]} > 0 ))
+              key_file="$(mktemp)"
+              for fingerprint in "${fingerprints[@]}"; do
+                curl --fail --silent --show-error --location \
+                  --retry 5 --retry-all-errors --max-time 60 \
+                  --output "${key_file}" \
+                  "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x${fingerprint}"
+                gpg --batch --import "${key_file}"
+                gpg --batch --with-colons --list-keys "${fingerprint}" >/dev/null
+              done
+            ' bash "${GITHUB_WORKSPACE}/packages/sequoia-sqv-openssl"
+
+      - name: Verify the source
+        shell: bash
+        run: |
+          set -euo pipefail
+          runuser -u builder -- env HOME=/home/builder LC_ALL=C \
+            bash -euo pipefail -c '
+              cd "$1"
+              makepkg --verifysource --noconfirm 2>&1 \
+                | tee "$2/source-verification.log"
+              makepkg --geninteg --noconfirm | tee "$2/source-checksums.txt"
+              tag="v$(awk "\$1 == \"pkgver\" { print \$3 }" .SRCINFO)"
+              {
+                printf "tag object: "
+                git -C sequoia-sqv rev-parse --verify "refs/tags/${tag}"
+                printf "commit: "
+                git -C sequoia-sqv rev-parse --verify "refs/tags/${tag}^{commit}"
+                git -C sequoia-sqv verify-tag "${tag}" 2>&1
+              } | tee "$2/source-tag.txt"
+            ' bash "${GITHUB_WORKSPACE}/packages/sequoia-sqv-openssl" \
+            "${RUNNER_TEMP}/sequoia-sqv-openssl/build-info"
+
+      - name: Build the package and run upstream's tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          runuser -u builder -- env HOME=/home/builder LC_ALL=C \
+            PKGDEST="${RUNNER_TEMP}/sequoia-sqv-openssl/package" \
+            bash -euo pipefail -c '
+              cd "$1"
+              makepkg --cleanbuild --check --noconfirm 2>&1 | tee "$2/build.log"
+              cd "${PKGDEST}"
+              packages=(*.pkg.tar.zst)
+              (( ${#packages[@]} == 1 ))
+              sha256sum "${packages[0]}" | tee "${packages[0]}.sha256"
+            ' bash "${GITHUB_WORKSPACE}/packages/sequoia-sqv-openssl" \
+            "${RUNNER_TEMP}/sequoia-sqv-openssl/build-info"
+
+      - name: Check the package's files, metadata, and libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          runuser -u builder -- env HOME=/home/builder LC_ALL=C \
+            bash -euo pipefail -c '
+              package=("$1"/package/*.pkg.tar.zst)
+              info="$1/build-info"
+              work="$(mktemp -d)"
+
+              printf "%s\n" \
+                .BUILDINFO \
+                .MTREE \
+                .PKGINFO \
+                usr/lib/sequoia-sqv-openssl/sqv \
+                usr/share/licenses/sequoia-sqv-openssl/LICENSE.txt \
+                >"${work}/expected-files.txt"
+              bsdtar -tf "${package[0]}" | sed "/\/\$/d" | sort >"${info}/package-files.txt"
+              diff -u "${work}/expected-files.txt" "${info}/package-files.txt"
+
+              bsdtar -xOf "${package[0]}" .PKGINFO >"${info}/PKGINFO.txt"
+              bsdtar -xOf "${package[0]}" .BUILDINFO >"${info}/BUILDINFO.txt"
+              if grep -E "^(backup|conflict|group|provides|replaces) = " "${info}/PKGINFO.txt"; then
+                echo "The package has metadata that it must not have" >&2
+                exit 1
+              fi
+
+              # Work out the dependencies from the libraries that the program
+              # links: the package that owns each one, and the library version
+              # for those that OpenSSL owns.
+              bsdtar -xf "${package[0]}" -C "${work}" usr/lib/sequoia-sqv-openssl/sqv
+              readelf -d "${work}/usr/lib/sequoia-sqv-openssl/sqv" \
+                | sed -n "s/.*(NEEDED).*\[\(.*\)\].*/\1/p" \
+                | sort >"${info}/linked-libraries.txt"
+              cat "${info}/linked-libraries.txt"
+              while IFS= read -r library; do
+                owner="$(pacman -Qqo "/usr/lib/${library}")"
+                printf "%s\n" "${owner}"
+                if [[ "${owner}" == openssl ]]; then
+                  printf "%s.so=%s-64\n" "${library%%.so.*}" "${library##*.so.}"
+                fi
+              done <"${info}/linked-libraries.txt" | sort -u >"${work}/linked-dependencies.txt"
+              sed -n "s/^depend = //p" "${info}/PKGINFO.txt" \
+                | sort >"${work}/package-dependencies.txt"
+              diff -u "${work}/linked-dependencies.txt" "${work}/package-dependencies.txt"
+              grep -Fx "libcrypto.so=4-64" "${work}/package-dependencies.txt"
+            ' bash "${RUNNER_TEMP}/sequoia-sqv-openssl"
+
+      - name: Install the package beside Arch's sequoia-sqv
+        shell: bash
+        run: |
+          set -euo pipefail
+          pacman -U --noconfirm "${RUNNER_TEMP}"/sequoia-sqv-openssl/package/*.pkg.tar.zst
+          [[ "$(pacman -Qqo /usr/bin/sqv)" == sequoia-sqv ]]
+          [[ "$(pacman -Qqo /usr/lib/sequoia-sqv-openssl/sqv)" == sequoia-sqv-openssl ]]
+
+      - name: Check signatures with throwaway keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          runuser -u builder -- env LC_ALL=C \
+            bash -euo pipefail -c '
+              sqv=/usr/lib/sequoia-sqv-openssl/sqv
+              work="$(mktemp -d)"
+              export HOME="${work}/home" SEQUOIA_HOME="${work}/sequoia"
+              mkdir "${HOME}" "${SEQUOIA_HOME}"
+              cd "${work}"
+
+              sign() {
+                local name="$1" cipher_suite="$2" profile="$3" algorithm="$4"
+                printf "Signed file for %s\n" "${name}" >"${name}.txt"
+                sq key generate --batch --own-key --name "Throwaway ${name}" \
+                  --without-password --cannot-encrypt --cannot-authenticate \
+                  --cipher-suite "${cipher_suite}" --profile "${profile}" \
+                  --output "${name}.key" --rev-cert "${name}.rev"
+                sq key delete --batch --cert-file "${name}.key" --output "${name}.cert"
+                sq sign --batch --signer-file "${name}.key" \
+                  --signature-file "${name}.sig" "${name}.txt"
+                sq packet dump "${name}.sig" >"${name}.dump"
+                grep -E "^ *Pk algo: " "${name}.dump"
+                grep -Eq "^ *Pk algo: ${algorithm}\$" "${name}.dump"
+              }
+
+              accept() {
+                local name="$1" expected actual
+                sq inspect "${name}.cert" >"${name}.inspect"
+                expected="$(awk "\$1 == \"Fingerprint:\" { print \$2; exit }" \
+                  "${name}.inspect")"
+                actual="$("${sqv}" --keyring="${name}.cert" \
+                  --signature-file="${name}.sig" "${name}.txt")"
+                [[ -n "${expected}" && "${actual}" == "${expected}" ]]
+                echo "${name}: accepted, signed by ${actual}"
+              }
+
+              refuse() {
+                local name="$1" status=0 actual
+                actual="$("${sqv}" --keyring="${name}.cert" \
+                  --signature-file="${name}.sig" "${name}.txt")" || status=$?
+                [[ "${status}" == 1 && -z "${actual}" ]]
+                echo "${name}: refused after the signed file changed"
+              }
+
+              "${sqv}" --version | tee version.txt
+              grep -Fq "using OpenSSL 4." version.txt
+
+              sign ml-dsa-65-ed25519 mldsa65-ed25519 rfc9580 "ML-DSA-65[+]Ed25519"
+              accept ml-dsa-65-ed25519
+              echo "One more line" >>ml-dsa-65-ed25519.txt
+              refuse ml-dsa-65-ed25519
+
+              sign ed25519 cv25519 rfc4880 EdDSA
+              accept ed25519
+            ' 2>&1 | tee "${RUNNER_TEMP}/sequoia-sqv-openssl/build-info/signature-checks.log"
+
+      - name: Keep the package and its build information
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sequoia-sqv-openssl-package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sequoia-sqv-openssl/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Keep the build information of a failed run
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: sequoia-sqv-openssl-failed-build-info-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sequoia-sqv-openssl/build-info/
+          if-no-files-found: warn
+          retention-days: 90
+
+  required:
+    name: sequoia-sqv-openssl package gate
+    needs: [build]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    permissions: {}
+    steps:
+      - name: Check required job results
+        if: ${{ always() }}
+        shell: sh
+        working-directory: .
+        env:
+          NEEDS_RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          printf 'Needed job results: %s\n' "$NEEDS_RESULTS"
+          remaining=$NEEDS_RESULTS
+          while :; do
+            case "$remaining" in
+              success) exit 0 ;;
+              success,*) remaining=${remaining#*,} ;;
+              *) exit 1 ;;
+            esac
+          done
